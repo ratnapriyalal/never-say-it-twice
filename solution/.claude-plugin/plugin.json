@@ -1,5 +1,7 @@
 {
   "name": "never-say-it-twice",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "A project memory for Claude Code: keeps decisions with who/when/why, expires rules when their condition is met, scopes them to where they belong, learns from failures, and blocks repeat violations.",
+  "author": { "name": "ratnapriyalal" },
+  "keywords": ["memory", "rules", "hooks", "decisions"]
 }

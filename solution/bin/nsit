@@ -1,0 +1,9 @@
+#!/bin/sh
+# never-say-it-twice launcher: hands off to the stdlib-only Python engine.
+# If python3 is missing it says so on stderr and exits 0, so a hook never breaks a session.
+root=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd) || exit 0
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "never-say-it-twice: python3 not found, plugin inactive for this call." >&2
+  exit 0
+fi
+exec python3 -B "$root/engine/cli.py" "$@"
