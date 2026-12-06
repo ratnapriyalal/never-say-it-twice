@@ -133,6 +133,49 @@ class Rules(Base):
         self.assertEqual(helpers.rd(p), body)
         self.assertEqual(os.stat(p).st_mtime_ns, before)
 
+    def test_scoped_rule_bodies_never_appear_in_proposals_only_their_id(self):
+        self.write("CLAUDE.md", "Always use docker compose.\nAlways use yarn.\nAlways use npm.\nAlways use pip.\n")
+        self.rule("cmd", "ZZCMDBODY never use docker compose; use podman.", scope="command",
+                  match={"tool": "Bash", "pattern": "docker"})
+        self.rule("tsk", "ZZTASKBODY never use yarn when billing.", scope="task", keywords=["billing"])
+        self.rule("pth", "ZZPATHBODY use pnpm instead of npm in web.", scope="path", paths=["web/**"])
+        self.rule("glb", "ZZGLOBALBODY use uv instead of pip.", scope="global")
+        props = {p["rule"]: p for p in self.scan() if p["kind"] == "contradiction"}
+        self.assertEqual(sorted(props), ["cmd", "glb", "pth", "tsk"])
+        for rid in ("cmd", "tsk", "pth"):
+            text = props[rid]["detail"] + props[rid]["suggestion"]
+            self.assertIn("rule " + rid, text)
+            self.assertNotIn("ZZ", text)
+        self.assertIn("ZZGLOBALBODY", props["glb"]["suggestion"])  # a global rule is in Claude's context anyway
+        self.assertNotIn("ZZ", claudemd.render(self.scan()).replace("ZZGLOBALBODY", ""))
+
+    def test_a_multi_sentence_line_is_never_proposed_for_deletion(self):
+        self.rule("mk", "Deploy with make deploy.")
+        self.write("Makefile", "deploy:\n\techo\n")
+        self.write("CLAUDE.md", "Install with `make deploy`. Deploy with make deploy. Logs are in /var/log.\n")
+        self.assertEqual([p for p in self.scan() if p["kind"] == "duplicate"], [])
+
+    def test_a_single_instruction_duplicate_is_still_found(self):
+        self.rule("t", "Write tests with pytest, not unittest.")
+        self.write("CLAUDE.md", "- Write tests with pytest, not unittest\n")
+        self.assertEqual([p["kind"] for p in self.scan()], ["duplicate"])
+
+    def test_a_longer_line_that_contains_the_rule_is_not_a_duplicate(self):
+        self.rule("t", "Write tests with pytest, not unittest.")
+        self.write("CLAUDE.md", "Write tests with pytest, not unittest, and keep them next to the code they cover.\n")
+        self.assertEqual([p for p in self.scan() if p["kind"] == "duplicate"], [])
+
+    def test_a_contradiction_does_not_hide_a_broken_reference_on_the_same_line(self):
+        self.rule("pm", "Use pnpm instead of npm.")
+        self.write("CLAUDE.md", "Always use npm (see `gone/guide.md`).\n")
+        self.assertEqual(sorted(p["kind"] for p in self.scan() if p["line_no"] == 1), ["broken-ref", "contradiction"])
+
+    def test_a_duplicate_does_not_hide_a_broken_script_on_the_same_line(self):
+        self.write("package.json", '{"scripts": {"build": "x"}}')
+        self.write("CLAUDE.md", "Build the project first with `npm run bild`.\nBuild the project first with `npm run bild`.\n")
+        kinds = [(p["line_no"], p["kind"]) for p in self.scan()]
+        self.assertEqual(kinds, [(1, "broken-script"), (2, "duplicate"), (2, "broken-script")])
+
     def test_render_is_short(self):
         self.rule("a", "Use pnpm instead of npm.")
         self.write("CLAUDE.md", "".join("Always use npm for thing %d.\n" % i for i in range(9)))

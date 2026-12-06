@@ -61,8 +61,11 @@ class Base(helpers.TmpProject):
 class Quiet(Base):
     def test_a_project_with_no_rules_is_never_touched(self):
         self.write("CLAUDE.md", "Just some notes.\n")
+        out = self.hook("sessionstart", self.payload("SessionStart", source="startup"))
+        text = out["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(text.startswith("never-say-it-twice: whenever the person mentions"))  # the directive, nothing else
+        self.assertNotIn("active rule", text)
         calls = [
-            ("sessionstart", self.payload("SessionStart", source="startup")),
             ("userpromptsubmit", self.payload("UserPromptSubmit", prompt="please fix the typo in README")),
             ("pretooluse", self.payload("PreToolUse", tool_name="Bash", tool_input={"command": "ls"})),
             ("pretooluse", self.payload("PreToolUse", tool_name="Edit", tool_input={"file_path": self.dir + "/a", "old_string": "a", "new_string": "b"})),
@@ -86,7 +89,11 @@ class Quiet(Base):
     def test_garbage_input_never_crashes_a_session(self):
         for raw in ["", "not json", "[]", "null", "42", '{"session_id": 7, "tool_input": 3}', "{" * 5000, "\xff\xfe"]:
             for ev in hooks.EVENTS + ("unknown-event",):
-                self.assertIsNone(self.hook(ev, None, raw=raw), (ev, raw[:20]))
+                out = self.hook(ev, None, raw=raw)
+                if ev == "sessionstart":  # the standing directive is all it may say about nothing
+                    self.assertIn("whenever the person mentions", out["hookSpecificOutput"]["additionalContext"])
+                else:
+                    self.assertIsNone(out, (ev, raw[:20]))
 
     def test_run_swallows_handler_errors(self):
         real = hooks.HANDLERS["pretooluse"]
@@ -123,6 +130,24 @@ class Session(Base):
         self.assertIn("never-say-it-twice:remember", text)
         self.assertIn(os.path.join("scripts", "nsit"), text)
         self.assertLessEqual(len(text), 2500)
+
+    def test_the_standing_directive_is_first_in_every_session_with_or_without_rules(self):
+        want = ["never-say-it-twice: whenever the person mentions a project decision", "even casually inside a coding request",
+                "never-say-it-twice:remember", "who, when, why, scope", "never secrets", os.path.join("scripts", "nsit")]
+        first = self.start("a")["hookSpecificOutput"]["additionalContext"]
+        for w in want:
+            self.assertIn(w, first)
+        self.rule("r", "Prefer small commits.")
+        second = self.start("b")["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(second.startswith(first.splitlines()[0]))
+        self.assertLessEqual(len(first), 500)  # terse
+
+    def test_up_to_ten_stale_rules_are_listed(self):
+        for i in range(12):
+            self.rule("r%02d" % i, "Rule number %d keeps its notes in a file." % i, anchors=[{"file": "gone%02d.txt" % i}])
+        text = self.start()["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(sum(1 for l in text.splitlines() if l.startswith("- r") and "no longer exists" in l), 10)
+        self.assertIn("(+2 more)", text)
 
     def test_expired_rule_is_archived_and_reported(self):
         self.rule("until", "Leave the pricing page alone.", expires_when="file_exists:docs/redesign-done.md")
@@ -169,7 +194,8 @@ class Session(Base):
         self.assertEqual(self.s.load_state()["session"]["count"], 2)
 
     def test_unused_command_rule_is_retired_after_n_sessions(self):
-        self.rule("old", "Use the dev compose file.", scope="command", match={"tool": "Bash", "pattern": "compose"})
+        self.rule("old", "Use the dev compose file.", scope="command", source="failure",
+                  match={"tool": "Bash", "pattern": "compose"})
         env = dict(os.environ, NSIT_RETIRE_AFTER="3", CLAUDE_PROJECT_DIR=self.dir)
         for i in range(5):
             p = subprocess.run([WRAPPER, "hook", "sessionstart"], input=json.dumps(self.payload("SessionStart", "s%d" % i)),

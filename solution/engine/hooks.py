@@ -41,11 +41,21 @@ def _prune(st, keep=KEEP_SESSIONS):
 
 # ------------------------------------------------------------------ SessionStart
 
+STALE_SHOWN = 10
+
+
+def _directive():
+    """The one standing instruction: capture agreements made in passing, every session, in every project."""
+    return ("never-say-it-twice: whenever the person mentions a project decision, convention, preference, freeze or the "
+            "reason behind one, even casually inside a coding request, record it right away with the "
+            "never-say-it-twice:remember skill (who, when, why, scope; never secrets). CLI: %s" % common.nsit_cmd())
+
+
 def _summary(store, rules, rep, cm):
     counts = {}
     for r in rules:
         counts[r.meta.get("scope")] = counts.get(r.meta.get("scope"), 0) + 1
-    lines = []
+    lines = [_directive()]
     if rules:
         lines.append("never-say-it-twice: %d active rule(s) (%s)." % (
             len(rules), ", ".join("%d %s" % (n, s) for s, n in sorted(counts.items()))))
@@ -53,16 +63,14 @@ def _summary(store, rules, rep, cm):
         lines.append("Archived this session: " + "; ".join("%s (%s)" % a for a in rep.archived) + ".")
     if rep and rep.stale:
         lines.append("Possibly stale (verify, then update or retire with `%s rule update|expire <id>`):" % common.nsit_cmd())
-        for rid, probs in rep.stale[:4]:
+        for rid, probs in rep.stale[:STALE_SHOWN]:
             lines.append("- %s: %s" % (rid, "; ".join(probs)))
-        if len(rep.stale) > 4:
-            lines.append("- (+%d more)" % (len(rep.stale) - 4))
+        if len(rep.stale) > STALE_SHOWN:
+            lines.append("- (+%d more)" % (len(rep.stale) - STALE_SHOWN))
     if cm:
         lines.append("CLAUDE.md has lines to fix. Propose these edits to the person; never apply them silently:")
         lines.append(claudemd.render(cm))
-    if rules:
-        lines.append("Record new decisions with the never-say-it-twice:remember skill (CLI: %s)." % common.nsit_cmd())
-    return common.clip("\n".join(lines), common.INJECT_CAP + 500) if lines else None
+    return common.clip("\n".join(lines), common.INJECT_CAP + 900)
 
 
 def session_start(store, payload, sid):
@@ -83,8 +91,6 @@ def session_start(store, payload, sid):
         rules = store.list_rules()
     cm = claudemd.scan(store.project, rules)
     text = _summary(store, rules, rep, cm)
-    if not text:
-        return None
     return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
 
 

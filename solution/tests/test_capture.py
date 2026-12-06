@@ -68,6 +68,80 @@ class Cues(Base):
         self.assertIsNone(self.prompt("please rename the variable"))
 
 
+REMARKS = [
+    "Sam asked us to keep SQL in queries/ for DBA review", "we moved to pnpm after the lockfile broke",
+    "by the way the staging db is read-only on fridays", "Heads up: the payments service owner is Priya, ping her before touching it",
+    "we stopped supporting IE11 last quarter", "Legal said we can't log user emails", "ok so the convention here is tabs not spaces",
+    "remember that tests live next to the code", "Dave prefers small PRs so keep them under 300 lines",
+    "just so you know, CI only runs on linux", "we use pytest here", "Please don't touch the billing module, finance is auditing it",
+    "the migration folder is frozen till Q3", "We went with Postgres in the end", "The deploy script is flaky, always rerun it once",
+    "no more lodash, it bloated the bundle", "Let's keep API fields camelCase",
+    "I talked to Ana and we're keeping REST rather than GraphQL", "we decided to use Postgres", "from now on use pnpm",
+    "Sam asked us to keep SQL in queries/ for DBA review. Anyway, please add a function get_user(id) to src/app.py.",
+    "use Postgres for the analytics tables because the warehouse team needs it",
+]
+ORDINARY = [
+    "fix the failing test in checkout", "what does this function do?", "refactor the parser", "/review", "ok", "add a button",
+    "run the tests", "rename variable x to y", "add a function get_user(id) to src/app.py that loads a user from the database",
+    "explain how the cache works", "why is this test failing", "please add logging to the worker", "can you show me the diff",
+    "implement pagination for the users endpoint",
+]
+
+
+class Remarks(Base):
+    def test_natural_remarks_all_trigger_the_nudge(self):
+        for r in REMARKS:
+            self.assertTrue(capture.detect_cues(r), r)
+
+    def test_ordinary_requests_stay_quiet(self):
+        for q in ORDINARY:
+            self.assertEqual(capture.detect_cues(q), [], q)
+
+    def test_the_sam_remark_inside_a_coding_request_gets_the_nudge(self):
+        text = self.prompt("Sam asked us to keep SQL in queries/ for DBA review. Anyway, please add get_user(id) to src/app.py.")
+        self.assertIn("never-say-it-twice:remember", text)
+
+
+class SecretsInFailures(Base):
+    def test_password_flag_never_reaches_state_or_a_rule(self):
+        secret = "hunter2hunter2"
+        self.fail("pytest --password %s tests/" % secret, "Exit code 1\nAuthentication failed for user admin")
+        self.assertNotIn(secret, self.read(".claude/memory/state.json"))
+        self.assertTrue(self.s.load_state()["pending_failures"]["s1"][0]["secret"])
+        out = self.ok("python3 -m pytest --password %s tests/ -x" % secret)
+        self.assertIsNone(out)
+        self.assertEqual(self.s.list_rules(), [])
+        self.assertNotIn(secret, self.tree_text())
+        self.assertNotIn("s1", self.s.load_state()["pending_failures"])
+
+    def test_secret_named_env_assignment_in_the_failed_command(self):
+        self.fail("DB_PASS=foo pytest tests/", "Exit code 1\nboom")
+        self.assertNotIn("DB_PASS=foo", self.read(".claude/memory/state.json"))
+        self.ok("python3 -m pytest tests/ -x")
+        self.assertEqual(self.s.list_rules(), [])  # even though the fix itself is clean
+
+    def test_secret_flag_in_the_fix_only(self):
+        self.fail("pytest tests/", "Exit code 1\nboom")
+        self.ok("python3 -m pytest --token abcdef1234567890 tests/")
+        self.assertEqual(self.s.list_rules(), [])
+        self.assertNotIn("abcdef1234567890", self.tree_text())
+
+    def test_secret_in_the_error_text_is_scrubbed_before_it_is_stored(self):
+        self.fail("npm test", "Exit code 1\nError: bad token: ghx_notarealprefix1234567890abcdef rejected")
+        self.assertNotIn("ghx_notarealprefix", self.read(".claude/memory/state.json"))
+        self.ok("npm run test:unit")
+        self.assertEqual(self.s.list_rules(), [])
+
+    def test_variable_references_are_not_secrets_but_the_slot_still_blocks_learning(self):
+        self.fail("pytest --password $DB_PASS tests/", "Exit code 1\nboom")
+        self.ok("python3 -m pytest tests/ -x")
+        self.assertEqual(self.s.list_rules(), [])
+
+    def test_clean_pairs_are_still_learned(self):
+        self.fail("npm test", "Exit code 1\nError: no test specified")
+        self.assertIsNotNone(self.ok("npm run test:unit"))
+
+
 class TaskScoped(Base):
     def setUp(self):
         super().setUp()

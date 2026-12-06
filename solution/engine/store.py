@@ -30,7 +30,7 @@ class StoreError(ValueError):
 
 SCOPES = ("global", "path", "command", "task")
 ENFORCE = ("remind", "block")
-SOURCES = ("user", "failure", "claude")
+SOURCES = ("user", "failure", "claude", "claudemd")
 MATCH_TOOLS = ("Bash", "Edit", "Write")
 
 MAX_BODY = 500
@@ -464,7 +464,7 @@ class Store:
     # -- runtime state
     @staticmethod
     def _default_state():
-        return {"version": 1, "rules": {}, "session": {}, "pending_failures": {}}
+        return {"version": 1, "rules": {}, "session": {}, "pending_failures": {}, "claudemd": {}}
 
     def load_state(self):
         try:

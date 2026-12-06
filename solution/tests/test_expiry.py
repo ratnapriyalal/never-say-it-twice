@@ -196,9 +196,110 @@ class Anchors(Base):
         self.assertEqual(self.run_expiry(count=3)[0].stale, [])
 
 
+class Moves(Base):
+    """Renames: staged (`git mv` not yet committed), committed, and whole folders."""
+
+    def setUp(self):
+        super().setUp()
+        self.init_repo()
+        self.write("src/api/users.py", "def f():\n    return 1\n" * 12)
+        self.write("src/api/orders.py", "def g():\n    return 2\n" * 12)
+        self.commit_all("add")
+
+    def problems(self, count=2):
+        rep, _ = self.run_expiry(count=count)
+        return dict(rep.stale)
+
+    def test_an_uncommitted_git_mv_still_names_the_new_home(self):
+        self.add("f", anchors=[{"file": "src/api/users.py"}])
+        self.run_expiry(count=1)
+        self.git("mv", "src/api/users.py", "src/api/accounts.py")  # staged, not committed
+        self.assertIn("moved to src/api/accounts.py", self.problems()["f"][0])
+
+    def test_a_folder_rename_staged_or_committed_names_the_new_folder(self):
+        self.add("d", anchors=[{"file": "src/api"}])
+        self.run_expiry(count=1)
+        self.git("mv", "src/api", "src/routes")
+        self.assertIn("src/api no longer exists (moved to src/routes)", self.problems()["d"][0])
+        self.commit_all("rename")
+        self.assertIn("moved to src/routes", self.problems(count=3)["d"][0])
+
+    def test_a_path_glob_whose_folder_moved_says_what_to_change_it_to(self):
+        self.add("p", scope="path", paths=["src/api/**"])
+        self.run_expiry(count=1)
+        self.git("mv", "src/api", "src/routes")
+        msg = self.problems()["p"][0]
+        self.assertIn("no file matches src/api/**", msg)
+        self.assertIn("update paths to src/routes/**", msg)
+
+    def test_plain_mv_without_git_is_just_missing(self):
+        self.add("f", anchors=[{"file": "src/api/users.py"}])
+        os.rename(os.path.join(self.dir, "src/api/users.py"), os.path.join(self.dir, "src/api/accounts.py"))
+        self.assertIn("deleted or renamed", self.problems(count=1)["f"][0])
+
+
+class BodyText(Base):
+    """A rule with no anchors still goes stale when the files and scripts its text names are gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("src/api/users.py", "x")
+        self.write("package.json", '{"scripts": {"db:seed": "x", "test": "y"}}')
+        self.write("Makefile", "deploy:\n\techo\n")
+
+    def stale(self, count):
+        return dict(self.run_expiry(count=count)[0].stale)
+
+    def test_backticked_and_plain_paths_and_scripts(self):
+        self.add("a", body="Users endpoints live in `src/api/users.py`.")
+        self.add("b", body="All API code lives in src/api/ and is reviewed by Sam.")
+        self.add("c", body="Seed with `npm run db:seed`, never reset.")
+        self.add("d", body="Run npm run db:seed after every pull.")
+        self.assertEqual(self.stale(1), {})  # nothing is missing yet
+        os.unlink(os.path.join(self.dir, "src/api/users.py"))
+        os.rmdir(os.path.join(self.dir, "src/api"))
+        self.write("package.json", '{"scripts": {"test": "y"}}')
+        got = self.stale(2)
+        self.assertEqual(sorted(got), ["a", "b", "c", "d"])
+        self.assertIn("src/api/users.py", got["a"][0])
+        self.assertIn("src/api/", got["b"][0])
+        self.assertIn("db:seed", got["c"][0])
+        self.assertIn("db:seed", got["d"][0])
+
+    def test_not_in_the_session_the_rule_was_created(self):
+        self.add("a", body="Users endpoints live in `src/api/gone.py`.")
+        self.assertEqual(self.stale(1), {})
+        self.assertIn("a", self.stale(2))
+
+    def test_a_folder_that_never_existed_is_not_stale(self):
+        self.add("sql", body="Keep SQL in queries/ for DBA review.")  # to be created: first component absent
+        self.add("fine", body="Seed with `npm run db:seed`; see src/api/ and `src/api/users.py`.")
+        self.stale(1)
+        self.assertEqual(self.stale(2), {})
+
+    def test_make_targets_and_moved_files_in_text(self):
+        self.init_repo()
+        self.write("lib/helpers.py", "def f():\n    return 1\n" * 15)
+        self.commit_all("a")
+        self.add("m", body="Deploy with `make deploy`.")
+        self.add("h", body="Shared code is in `lib/helpers.py`.")
+        self.stale(1)
+        self.git("mv", "lib/helpers.py", "lib/utils.py")
+        self.write("Makefile", "release:\n\techo\n")
+        got = self.stale(2)
+        self.assertIn("deploy", got["m"][0])
+        self.assertIn("was moved to `lib/utils.py`", got["h"][0])
+
+    def test_anchors_take_precedence_and_do_not_double_report(self):
+        self.add("a", body="Users live in `src/api/users.py`.", anchors=[{"file": "src/api/users.py"}])
+        self.stale(1)
+        os.unlink(os.path.join(self.dir, "src/api/users.py"))
+        self.assertEqual(len(self.stale(2)["a"]), 1)
+
+
 class Retirement(Base):
-    def test_unused_command_rule_is_archived_after_15_sessions(self):
-        self.add(scope="command", match={"tool": "Bash", "pattern": "x"})
+    def test_unused_failure_rule_is_archived_after_15_sessions(self):
+        self.add(source="failure", scope="command", match={"tool": "Bash", "pattern": "x"})
         self.run_expiry(count=1)
         rep, _ = self.run_expiry(count=15)
         self.assertEqual(self.active(), ["r"])  # 14 sessions idle
@@ -208,7 +309,7 @@ class Retirement(Base):
         self.assertIn("unused", self.s.list_archived()[0].meta["archived_reason"])
 
     def test_env_overrides_threshold_and_zero_disables(self):
-        self.add(scope="task", keywords=["billing"])
+        self.add(source="failure", scope="task", keywords=["billing"])
         self.run_expiry(count=1)
         self.run_expiry(count=4, env={"NSIT_RETIRE_AFTER": "0"})
         self.assertEqual(self.active(), ["r"])
@@ -220,7 +321,7 @@ class Retirement(Base):
         self.assertEqual(expiry.retire_after({}), 15)
 
     def test_use_resets_the_clock(self):
-        self.add(scope="command", match={"tool": "Bash", "pattern": "x"})
+        self.add(source="failure", scope="command", match={"tool": "Bash", "pattern": "x"})
         self.run_expiry(count=1)
         st = self.s.load_state()
         st["session"]["count"] = 10
@@ -231,6 +332,15 @@ class Retirement(Base):
         st["session"]["count"] = 20
         expiry.run(self.s, st, TODAY, env={})
         self.assertEqual(self.active(), ["r"])  # idle 10 < 15
+
+    def test_a_persons_decision_is_never_retired_for_lack_of_use(self):
+        self.add("cmd", scope="command", match={"tool": "Bash", "pattern": "x"})
+        self.add("tsk", scope="task", keywords=["billing"])
+        self.add("claude", scope="command", match={"tool": "Bash", "pattern": "y"}, source="claude")
+        self.run_expiry(count=1)
+        rep, _ = self.run_expiry(count=400)
+        self.assertEqual(self.active(), ["claude", "cmd", "tsk"])
+        self.assertEqual(rep.archived, [])
 
     def test_only_unobservable_kinds_are_exempt(self):
         self.add("g", scope="global")

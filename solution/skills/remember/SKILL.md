@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Record, update or retire a project agreement so it is never said twice. Use when the person states a decision, a correction, a standing preference, or a temporary rule ("we decided", "from now on", "never use", "until X ships", "don't touch Y until Z"), or when a never-say-it-twice nudge or session summary asks for it.
+description: Record, update or retire a project agreement so it is never said twice. Use as soon as the person states or even casually mentions a project decision, convention, preference, freeze, who asked for something, or the reason behind one ("Sam asked us to keep SQL in queries/", "we moved to pnpm after the lockfile broke", "we decided", "from now on", "never use", "until X ships"), including inside a normal coding request, or when a never-say-it-twice directive, nudge or session summary asks for it.
 ---
 
 # Remember what was agreed
@@ -10,6 +10,14 @@ Rules live in the project as short Markdown files. Always go through the CLI; ne
 
 CLI: `"${CLAUDE_PLUGIN_ROOT}/scripts/nsit"` (if that variable is empty, use the absolute path printed in the
 session summary or nudge). Shortened below as `nsit`.
+
+## 0. In passing counts
+
+A remark made while asking for something else ("Sam asked us to keep SQL in queries/ for DBA review. Anyway,
+add a function…") is still an agreement. Record it right away with one `rule add`, then carry on with the
+task; do not interrupt the person or ask permission. If no reason was given, write the one that was implied
+(who asked, what it protects). Never put a password, token, key or `.env` value in a rule, even if it was
+said out loud.
 
 ## 1. Look first, then write
 

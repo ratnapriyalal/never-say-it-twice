@@ -6,6 +6,7 @@ to Claude as context so Claude can propose the exact edit and the person accepts
 import difflib
 import os
 import re
+import shlex
 
 import common
 
@@ -87,13 +88,30 @@ def _contradiction(line, rule, forbid, prefer):
     return None
 
 
+def _sentences(s):
+    return [p for p in re.split(r"(?<=[.!?])\s+(?=[A-Z`\"'(])", s.strip()) if p.strip()]
+
+
 def _duplicate(line, rule_norm):
+    """Is this whole line the same single instruction as the rule? A multi-sentence line that merely repeats
+    one clause is never a duplicate: proposing to delete it would delete the rest of the line too."""
+    if len(_sentences(re.sub(r"^[\s>*\-\d.)#]+", "", line))) >= 2:
+        return False
     n = _norm(line)
     if len(n) < 15 or not rule_norm:
         return False
-    if len(n) >= 30 and (n in rule_norm or rule_norm in n):
+    shorter, longer = sorted((len(n), len(rule_norm)))
+    if shorter >= 15 and longer <= shorter * 1.3 and (n in rule_norm or rule_norm in n):
         return True
     return difflib.SequenceMatcher(None, n, rule_norm).ratio() >= 0.85
+
+
+def _replacement_hint(r):
+    """Only a global rule (already in Claude's context) may have its text echoed at session start."""
+    if r.meta.get("scope") == "global":
+        return 'replace the line with: "%s" (rule %s, %s, %s)' % (
+            common.clip(" ".join(r.body.split()), 160), r.id, r.meta.get("who"), r.meta.get("when"))
+    return "rewrite the line to agree with rule %s (read it with `rule list`)" % r.id
 
 
 # ---------------------------------------------------------- scan
@@ -104,7 +122,7 @@ def scan(project, rules, only=None):
     if not lines:
         return []
     check_refs = only is None
-    rules = [r for r in rules if only is None or r.id in only]
+    rules = [r for r in rules if (only is None or r.id in only) and r.meta.get("source") != "claudemd"]
     facts = [(r, _facts(r), _norm(r.body)) for r in rules]
     files = _project_files(project) if check_refs else set()
     basenames = {f.rsplit("/", 1)[-1] for f in files}
@@ -126,32 +144,33 @@ def scan(project, rules, only=None):
             continue
         if not s or len(s) > 400:
             continue
-        found = None
+        finds = []
         for r, (forbid, prefer), rn in facts:
             why = _contradiction(line, r, forbid, prefer)
             if why:
-                found = dict(kind="contradiction", rule=r.id, detail=why,
-                             suggestion='replace the line with: "%s" (rule %s, %s, %s)' % (
-                                 common.clip(" ".join(r.body.split()), 160), r.id, r.meta.get("who"), r.meta.get("when")))
+                finds.append(dict(kind="contradiction", rule=r.id, detail=why, suggestion=_replacement_hint(r)))
                 break
             if _duplicate(line, rn):
-                found = dict(kind="duplicate", rule=r.id, detail="repeats rule %s" % r.id,
-                             suggestion="remove the line; rule %s already carries it with who/when/why" % r.id)
+                finds.append(dict(kind="duplicate", rule=r.id, detail="repeats rule %s" % r.id,
+                                  suggestion="remove the line; rule %s already carries it with who/when/why" % r.id))
                 break
-        if not found and check_refs:
+        if check_refs:
             n = _norm(line)
             if len(n) >= 20 and n in seen_norm:
-                found = dict(kind="duplicate", rule=None, detail="same as line %d" % seen_norm[n],
-                             suggestion="remove one of the two")
+                finds.append(dict(kind="duplicate", rule=None, detail="same as line %d" % seen_norm[n],
+                                  suggestion="remove one of the two"))
             seen_norm.setdefault(n, i)
-        if not found and check_refs:
-            found = _broken_ref(project, line, in_fence, files, basenames)
-            if not found:
-                if pkg_scripts is None:
-                    pkg_scripts = _scripts_of(project, "package.json")
-                    make_targets = _make_targets(project)
-                found = _broken_script(line, in_fence, pkg_scripts, make_targets)
-        if found:
+            # a duplicate or contradiction on a line never hides a broken reference on the same line
+            ref = _broken_ref(project, line, in_fence, files, basenames)
+            if ref:
+                finds.append(ref)
+            if pkg_scripts is None:
+                pkg_scripts = _scripts_of(project, "package.json")
+                make_targets = _make_targets(project)
+            scr = _broken_script(line, in_fence, pkg_scripts, make_targets)
+            if scr:
+                finds.append(scr)
+        for found in finds:
             found.update(file=rel, line_no=i, line=s)
             props.append(found)
     return props
@@ -234,3 +253,87 @@ def render(props, limit=4, cap=900):
     if len(props) > limit:
         out.append("- (+%d more)" % (len(props) - limit))
     return common.clip("\n".join(out), cap)
+
+
+# ---------------------------------------------------------- prohibitions written in CLAUDE.md itself
+
+_UNIT = r"(?:[^`.,;:\n]|[:.](?=\w))"
+_PROHIB = re.compile(
+    r"\b(?:never|don'?t|do not|must not|mustn'?t|avoid|stop)\b\s+(?:ever\s+)?"
+    r"(?:(?P<verb>run|running|use|using|call|calling|execute|executing|invoke|invoking)\s+)?"
+    r"(?P<what>`[^`\n]+`|" + _UNIT + r"{1,60}?)"
+    r"(?=\s*(?:[,;\n]|[:.](?!\w)|$)|\s+(?:instead|and|or|unless|because|since|when|if|without|on|in|for|with|at|to|from|"
+    r"inside|within|anywhere|here|there)\b)", re.I)
+_ALT = re.compile(
+    r"(?:\buse\b|\brun\b|\bprefer\b|\btry\b)\s+(?P<alt>`[^`\n]+`|[^`.,;\n]{1,60}?)(?=\s+instead|[.,;\n]|$)|"
+    r"\binstead(?:,|:)?\s+(?:use|run)\s+(?P<alt2>`[^`\n]+`|[^`.,;\n]{1,60}?)(?=[.,;\n]|$)", re.I)
+_KNOWN_TOOLS = {
+    "npm", "npx", "yarn", "pnpm", "bun", "pip", "pip3", "pipenv", "poetry", "uv", "python", "python3", "git", "docker",
+    "docker-compose", "kubectl", "helm", "make", "cargo", "go", "rm", "curl", "wget", "sudo", "brew", "apt", "apt-get",
+    "terraform", "ansible", "mvn", "gradle", "dotnet", "rake", "bundle", "composer", "gem", "mix", "deno", "node",
+}
+_SCRIPTISH = re.compile(r"^(?:[\w.-]+:[\w:.-]+|\./\S+|[\w./-]+\.(?:sh|py|js|rb))$")
+_NOT_A_COMMAND = {"the", "a", "an", "any", "your", "this", "that", "it", "more", "ever", "again", "them", "those", "these"}
+_RUN_VERBS = {"run", "running", "execute", "executing", "call", "calling", "invoke", "invoking"}
+
+
+def _command_pattern(tokens):
+    # a flag may sit anywhere after the command (`git push origin main --force`); other words stay adjacent
+    body = re.escape(tokens[0])
+    for t in tokens[1:]:
+        body += (r"[^;&|\n]*?[ \t]" if t.startswith("-") else r"\s+") + re.escape(t)
+    core = r"(?<![\w-])" + body + r"(?![\w-])"
+    if tokens[0].startswith("-") or ":" in tokens[0]:
+        return core  # a bare flag (`--force`) or script name (`db:reset`) is a problem anywhere in the command
+    return r"(?:^|[;&|(\n])\s*(?:(?:sudo|time|nohup|env)\s+)*" + core
+
+
+def prohibitions(project):
+    """Clear command prohibitions written in CLAUDE.md ('never run X', 'don't use X, use Y instead').
+
+    Returns [{id, file, line_no, line, what, alt, pattern}]. Read-only: nothing is written anywhere."""
+    rel, lines = _read_lines(project)
+    out, seen = [], set()
+    in_fence = in_comment = False
+    for i, line in enumerate(lines, 1):
+        s = line.strip()
+        if s.startswith("```") or s.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not s or len(s) > 400:
+            continue
+        if s.startswith("<!--") and "-->" in s:
+            continue
+        if "<!--" in s and "-->" not in s:
+            in_comment = True
+            continue
+        if in_comment:
+            in_comment = "-->" not in s
+            continue
+        for m in _PROHIB.finditer(s):
+            raw = m.group("what").strip()
+            backticked = raw.startswith("`") and raw.endswith("`")
+            what = raw.strip("`").strip()
+            try:
+                tokens = shlex.split(what)
+            except ValueError:
+                tokens = what.split()
+            if not tokens or len(tokens) > 6 or tokens[0].lower() in _NOT_A_COMMAND:
+                continue
+            verb = (m.group("verb") or "").lower()
+            first = tokens[0].rsplit("/", 1)[-1]
+            ok = (backticked or (verb in _RUN_VERBS and len(tokens) <= 4) or first.lower() in _KNOWN_TOOLS
+                  or bool(_SCRIPTISH.match(tokens[0])) or tokens[0].startswith("-"))
+            if not ok:
+                continue
+            pid = "claudemd-" + re.sub(r"[^a-z0-9]+", "-", " ".join(tokens).lower()).strip("-")[:40].strip("-")
+            if pid in seen or pid == "claudemd-":
+                continue
+            seen.add(pid)
+            am = _ALT.search(s, m.end())
+            alt = None
+            if am:
+                alt = (am.group("alt") or am.group("alt2") or "").strip().strip("`").strip() or None
+            out.append(dict(id=pid, file=rel, line_no=i, line=s, what=" ".join(tokens), alt=alt,
+                            pattern=_command_pattern(tokens)))
+    return out

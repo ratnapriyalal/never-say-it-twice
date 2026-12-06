@@ -177,6 +177,16 @@ class Supersede(helpers.TmpProject):
         self.assertEqual(sorted(self.active()), ["api-naming", "docs"])
 
 
+class Sources(helpers.TmpProject):
+    def test_claudemd_is_a_valid_source_and_an_unknown_one_is_not(self):
+        s = store.Store(self.dir)
+        r = s.upsert(base(id="c", source="claudemd", scope="command", enforce="block",
+                          match={"tool": "Bash", "pattern": "x"}), "Never run x.", D)
+        self.assertEqual(s.get("c").meta["source"], "claudemd")
+        with self.assertRaises(store.StoreError):
+            s.upsert(base(id="d", source="bogus"), "text two", D)
+
+
 class Validation(helpers.TmpProject):
     def setUp(self):
         super().setUp()

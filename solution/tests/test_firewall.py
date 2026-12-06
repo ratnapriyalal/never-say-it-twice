@@ -115,6 +115,109 @@ class EnvValues(helpers.TmpProject):
         self.assertEqual(firewall.env_values(self.dir), ["8080"])
 
 
+LEAKS = [  # (text, the value that must never survive)
+    ("DB_PASS=supersecret123 pytest tests/", "supersecret123"),
+    ("DB_PASS=foo pytest", "foo"),
+    ("pytest --token abcdef1234567890 tests/", "abcdef1234567890"),
+    ("curl --password hunter2hunter2 https://x.test", "hunter2hunter2"),
+    ("tool --pass 'my pass phrase' go", "my pass phrase"),
+    ("npm test --api-key=abc123def456ghi789", "abc123def456ghi789"),
+    ("npm test --apikey abc123def456", "abc123def456"),
+    ("tool --secret=topsecretvalue", "topsecretvalue"),
+    ("tool --key sekritkey99", "sekritkey99"),
+    ("mysql -u root -pS3cretPassw0rd mydb", "S3cretPassw0rd"),
+    ("mysql -u root -p S3cretPassw0rd mydb", "S3cretPassw0rd"),
+    ("docker login -u me -p MyDockerPass99", "MyDockerPass99"),
+    ("curl -u admin:hunter2hunter2 https://x.test", "hunter2hunter2"),
+    ("redis-cli -a hunter2hunter2 ping", "hunter2hunter2"),
+    ("curl -H 'Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==' https://x.test", "dXNlcjpzdXBlcnNlY3JldA"),
+    ("curl -H 'Authorization: Token abc123def456' https://x.test", "abc123def456"),
+    ("curl -H 'X-Api-Key: abc123' https://x.test", "abc123"),
+    ("export GITHUB_PAT=notapattern12345678 && npm test", "notapattern12345678"),
+    ("API_KEY=abc123def456ghi789 npm test", "abc123def456ghi789"),
+    ("MY_SERVICE_CRED=hunter2hunter2 run", "hunter2hunter2"),
+    ("aws configure set aws_secret_access_key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+    ('{"password": "hunter2hunter2"}', "hunter2hunter2"),
+    ("db_password: correct-horse-battery", "correct-horse-battery"),
+    ("the password is hunter2hunter2", "hunter2hunter2"),
+    ("our db secret is Xk9fPq2LmN8vRt4Z", "Xk9fPq2LmN8vRt4Z"),
+    ("staging login: admin / Tr0ub4dor&3", "Tr0ub4dor&3"),
+    ("username bob password s3cr3tpass", "s3cr3tpass"),
+    ("the token for CI is ghx_notarealprefix1234567890abcdef", "ghx_notarealprefix1234567890abcdef"),
+    ("use the key 7f3a9c1e5b2d4f6a8c0e1b3d5f7a9c2e", "7f3a9c1e5b2d4f6a8c0e1b3d5f7a9c2e"),
+    ("my api key is abc123XYZ789", "abc123XYZ789"),
+]
+BENIGN = [
+    "mkdir -p build/out", "docker run -p 8080:80 nginx", "pytest -p no:cacheprovider tests/", "ssh -p 22 host.example",
+    "npm test --token-cache", "git log --author=Sam --oneline", "Use tokens from the vault", "The key is stored in the vault",
+    "password: use the vault", "author: ratnapriyalal", "npm run build -- --key", "export PATH=/usr/local/bin:$PATH",
+    "DB_PASSWORD=$DB_PASSWORD npm test", "curl -u $USER:$PASS https://x.test", "docker login -u me -p $DOCKER_PASS",
+    "Never run git push --force; use --force-with-lease.", "Run db:seed, never db:reset.", "keep SQL in queries/ for DBA review",
+    "we moved to pnpm after the lockfile broke", "The token is expired", "the secret is out", "set the key to the id",
+    "Sam said the password policy is strict", "compass=north-east-1234",
+]
+
+
+class BackDoors(helpers.TmpProject):
+    def test_every_known_leak_shape_is_redacted(self):
+        for text, secret in LEAKS:
+            clean, labels = firewall.redact(text)
+            self.assertTrue(labels, text)
+            self.assertNotIn(secret, clean, text)
+
+    def test_ordinary_commands_and_prose_are_left_alone(self):
+        for text in BENIGN:
+            self.assertEqual(firewall.redact(text), (text, []), text)
+
+    def test_redaction_is_idempotent_for_the_new_shapes(self):
+        for text, _ in LEAKS:
+            once, _ = firewall.redact(text)
+            self.assertEqual(firewall.redact(once), (once, []), text)
+
+    def test_secret_slots_are_detected_whatever_the_value(self):
+        for cmd in ["tool --password $X", "DB_PASS=$DB_PASS pytest", "mysql -p x", "curl -u me:$PW https://x.test",
+                    "tool --token=abc", "GITHUB_PAT=$PAT make"]:
+            self.assertTrue(firewall.has_secret_slot(cmd), cmd)
+        for cmd in ["npm test", "mkdir -p x", "docker run -p 8080:80 x", "pytest -p no:cacheprovider", "git push --force",
+                    "npm run build -- --key", "ls -la", "tool --token-cache dir"]:
+            self.assertFalse(firewall.has_secret_slot(cmd), cmd)
+
+    def test_env_forms(self):
+        self.write(".env", '''export DB_PASSWORD="quoted-secret-111"
+API_TOKEN='single-quoted-222'
+INLINE_KEY=inlinevalue333 # trailing comment
+QUOTED_COMMENT_SECRET="qc-secret-444" # comment after quotes
+SPACED_TOKEN = spaced-888
+HASH_SECRET="has#hash-999" # c
+ESC_SECRET="say \\"hi\\"-1010"
+MULTI_SECRET="line-one-555
+line-two-666
+line-three-777"
+AFTER_SECRET=after-multiline-1212
+''')
+        vals = firewall.env_values(self.dir)
+        for v in ["quoted-secret-111", "single-quoted-222", "inlinevalue333", "qc-secret-444", "spaced-888", "has#hash-999",
+                  'say "hi"-1010', "line-one-555", "line-two-666", "line-three-777", "after-multiline-1212"]:
+            self.assertIn(v, vals, v)
+        self.assertFalse([v for v in vals if v.startswith(('"', "'"))], vals)  # no value keeps its quotes
+        for bare in ["qc-secret-444", "has#hash-999", "line-one-555", "line-two-666", "line-three-777", "after-multiline-1212"]:
+            clean, labels = firewall.redact("it is %s here" % bare, self.dir)
+            self.assertEqual(labels, ["env"], bare)
+            self.assertNotIn(bare, clean)
+
+    def test_a_multiline_value_that_never_closes_does_not_swallow_the_file(self):
+        self.write(".env", 'BROKEN_SECRET="never closed 1234\nNEXT_TOKEN=next-value-9999\n')
+        vals = firewall.env_values(self.dir)
+        self.assertIn("next-value-9999", vals)
+
+    def test_a_pem_block_in_env_is_blocked_line_by_line(self):
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "A1b2C3d4"
+        begin, end = "-----" + "BEGIN PRIVATE" + " KEY-----", "-----" + "END PRIVATE" + " KEY-----"  # built at runtime
+        self.write(".env", 'PRIVATE_KEY="%s\n%s\nsecondline1234567890abcd\n%s"\n' % (begin, body, end))
+        clean, labels = firewall.redact("leaked: secondline1234567890abcd", self.dir)
+        self.assertNotIn("secondline1234567890abcd", clean)
+
+
 class Objects(helpers.TmpProject):
     def test_nested_redaction_and_labels(self):
         obj = {"a": ["x " + fake("api")], "b": {"c": fake("github")}, "n": 3}

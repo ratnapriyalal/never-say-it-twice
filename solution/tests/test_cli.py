@@ -90,7 +90,11 @@ class Cli(helpers.TmpProject):
     def test_hook_stub_is_silent_and_exits_zero(self):
         for ev in ["sessionstart", "pretooluse", "posttooluse", "posttoolusefailure", "userpromptsubmit", "stop"]:
             rc, out, err = self.run_cli("hook", ev, stdin='{"cwd": "/x"}')
-            self.assertEqual((rc, out, err), (0, "", ""), ev)
+            self.assertEqual((rc, err), (0, ""), ev)
+            if ev == "sessionstart":  # only the standing directive
+                self.assertIn("whenever the person mentions", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+            else:
+                self.assertEqual(out, "", ev)
 
     def test_wrapper_runs_the_engine(self):
         p = subprocess.run([WRAPPER, "--project", self.dir, "rule", "list"], capture_output=True, text=True)

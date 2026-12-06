@@ -3,7 +3,8 @@
 1. expires_when: tag / branch_merged / date / file_exists / file_absent. Met -> archived.
 2. anchors (and path globs): a referenced file or script that moved or vanished -> rule marked stale
    (never auto-archived: the person decides) with a concrete proposal.
-3. unused command/task reminders: not used for NSIT_RETIRE_AFTER sessions (default 15) -> archived.
+3. unused command/task reminders the plugin learned from failures (source: failure): not used for
+   NSIT_RETIRE_AFTER sessions (default 15) -> archived. User-stated rules are never retired for lack of use.
 """
 import datetime
 import glob
@@ -11,6 +12,7 @@ import json
 import os
 import re
 
+import claudemd
 import common
 
 DEFAULT_RETIRE_AFTER = 15
@@ -141,7 +143,7 @@ def anchor_problems(project, rule):
             continue
         if not os.path.exists(os.path.join(project, f)):
             moved = common.moved_to(project, f)
-            probs.append("%s no longer exists" % f + (" (git history: moved to %s)" % moved if moved
+            probs.append("%s no longer exists" % f + (" (moved to %s)" % moved if moved
                                                       else " (deleted or renamed)"))
         elif script and not script_exists(project, f, script):
             probs.append("%s no longer defines `%s`" % (f, script))
@@ -155,7 +157,62 @@ def path_problems(project, rule):
     for g in globs:
         if glob.glob(os.path.join(project, g), recursive=True):
             return []
-    return ["no file matches %s any more" % ", ".join(globs)]
+    msg = "no file matches %s any more" % ", ".join(globs)
+    for g in globs:  # where did the folder the glob starts in go?
+        parts, lead = g.split("/"), []
+        for part in parts:
+            if re.search(r"[*?\[{]", part):
+                break
+            lead.append(part)
+        prefix = "/".join(lead)
+        if prefix and not os.path.exists(os.path.join(project, prefix)):
+            moved = common.moved_to(project, prefix)
+            if moved:
+                return [msg + " (%s moved to %s: update paths to %s)" % (prefix, moved, moved + g[len(prefix):])]
+    return [msg]
+
+
+class _Repo:
+    """Files and scripts of the project, read once per run and only if a rule needs them."""
+
+    def __init__(self, project):
+        self.project, self._files = project, None
+
+    def load(self):
+        if self._files is None:
+            self._files = claudemd._project_files(self.project)
+            self.basenames = {f.rsplit("/", 1)[-1] for f in self._files}
+            self.pkg = claudemd._scripts_of(self.project, "package.json")
+            self.make = claudemd._make_targets(self.project)
+        return self
+
+
+def body_problems(repo, rule):
+    """A rule with no anchors can still name files and scripts in its text (`src/api/`, `npm run db:seed`)."""
+    repo.load()
+    probs, seen = [], set()
+    for text in (rule.body, rule.meta.get("instead") or ""):
+        if not text:
+            continue
+        cands = list(claudemd._TICKS.findall(text))
+        for m in re.finditer(r"(?<![\w./`~-])((?:[\w.-]+/)+[\w.-]*)", text):
+            p = m.group(1)  # unquoted: only when it plainly is a path under a folder that exists
+            if (p.endswith("/") or re.search(r"\.[A-Za-z][A-Za-z0-9]{0,4}$", p)) and \
+                    os.path.exists(os.path.join(repo.project, p.split("/", 1)[0])):
+                cands.append(p)
+        for c in cands:
+            c = c.rstrip(".,;:")
+            if c in seen:
+                continue
+            seen.add(c)
+            hit = claudemd._broken_ref(repo.project, "`%s`" % c, False, repo._files, repo.basenames)
+            if hit:
+                probs.append("its text refers to a path that changed: %s" % hit["detail"] + (" (%s)" % hit["suggestion"] if "moved" in hit["detail"] else ""))
+        scr = (claudemd._broken_script(text, False, repo.pkg, repo.make)  # `make deploy` in backticks
+               or claudemd._broken_script(text, True, repo.pkg, repo.make))  # npm run x written plainly
+        if scr:
+            probs.append("its text uses a script that is gone: %s" % scr["detail"])
+    return probs[:3]
 
 
 # ------------------------------------------------------------ main entry
@@ -175,6 +232,7 @@ def run(store, st, today=None, env=None):
     limit = retire_after(env)
     count = common.session_count(st)
     rep = Report()
+    repo = _Repo(project)
     for rule in store.list_rules():
         rs = common.rule_state(st, rule.id)
         met, why = condition_met(project, rule.meta.get("expires_when", "manual"), today)
@@ -187,13 +245,17 @@ def run(store, st, today=None, env=None):
         probs = anchor_problems(project, rule)
         if rs.get("first_seen_session", count) < count:  # not in the session it was created
             probs += path_problems(project, rule)
+            if not probs:  # anchors are the precise check; the rule text is the fallback
+                probs += body_problems(repo, rule)
         if probs:
             rs["stale"] = {"detail": "; ".join(probs), "since_session": rs.get("stale", {}).get("since_session", count)}
             rep.stale.append((rule.id, probs))
         else:
             rs.pop("stale", None)
         scope, enforce = rule.meta.get("scope"), rule.meta.get("enforce")
-        if limit and scope in ("command", "task") and enforce == "remind":
+        # only what the plugin learned by itself is retired for lack of use; a person's decision stays
+        # until its expires_when, its anchors or a manual expire say otherwise
+        if limit and rule.meta.get("source") == "failure" and scope in ("command", "task") and enforce == "remind":
             idle = count - int(rs.get("last_used_session", count))
             if idle >= limit:
                 reason = "unused for %d sessions" % idle

@@ -17,21 +17,34 @@ import store as store_mod
 
 # ------------------------------------------------------------------ cues
 
+_NAME = r"(?:[A-Z][a-z]+|Legal|Security|Finance|Ops|QA|DBA|DBAs|the (?:team|client|customer|lead|boss|DBA|DBAs|PM|CTO))"
 _CUES = [
     ("decision", re.compile(
-        r"\b(we(?:'ve| have)?\s+(?:decided|agreed)|(?:it'?s|that'?s)\s+(?:decided|agreed)|decision\s*:|"
-        r"agreed\b|let'?s\s+(?:go with|stick with|use)|we(?:'re| are)\s+(?:going with|switching to)|"
-        r"we\s+switched\s+to)", re.I)),
+        r"\b(we(?:'ve| have)?\s+(?:decided|agreed|chose|picked|adopted|settled)|(?:it'?s|that'?s)\s+(?:decided|agreed|settled)|"
+        r"decision\s*:|agreed\b|let'?s\s+(?:go with|stick with|use|keep)|we(?:'re| are)\s+(?:going with|switching to|keeping|sticking)|"
+        r"we\s+(?:went|go)\s+with|we\s+(?:switched|moved|migrated)\s+to|we\s+(?:stopped|dropped|replaced|removed|banned|deprecated)|"
+        r"we\s+(?:use|prefer|keep|always|never|only)\b)", re.I)),
+    ("who said it", re.compile(
+        r"\b" + _NAME + r"\s+(?:asked|told|wants?|wanted|prefers?|preferred|said|requested|insists?|requires?|expects?|"
+        r"mentioned|suggested|approved|vetoed|signed off)\b|"
+        r"\b(?:asked|told|wants|wanted|requested|requires)\s+(?:us|me|you|that|to)\b|"
+        r"\b(?:said|says)\s+(?:we|to|that|you|not)\b", re.I)),
+    ("convention", re.compile(
+        r"\b(?:keep|put|store|place|leave)\s+[^.?!\n]{1,60}?\s+(?:in|under|inside|within|next to|out of)\s+\S+|"
+        r"\b(?:convention|policy|guideline|rule of thumb|standard practice|house style|our style)\b|"
+        r"\b(?:remember|note|heads[- ]up|fyi|btw|by the way|just so you know|for the record|in this (?:repo|project|codebase))\b[:, ]|"
+        r"\buse\s+[^.?!\n]{1,40}?\s+for\s+[^.?!\n]{1,40}|"
+        r"\b(?:tabs|spaces|camelCase|snake_case|kebab-case|PascalCase)\b[^.?!\n]{0,30}\bnot\b|"
+        r"\bonly\s+(?:use|run|via|through|in|on)\b|\bno more\s+\w+|\b(?:prefers?|preferred)\b", re.I)),
     ("standing instruction", re.compile(
-        r"\b(from now on|going forward|never\s+(?:use|run|call|edit|touch|commit)|always\s+(?:use|run|call)|"
-        r"stop\s+using|do\s*n[o']t\s+use|don'?t\s+use)\b", re.I)),
+        r"\b(from now on|going forward|never\s+\w+|always\s+\w+|stop\s+using|do\s*n[o']t\s+use|don'?t\s+use|must\s+not|mustn'?t|"
+        r"should\s*n[o']t)\b", re.I)),
     ("temporary rule", re.compile(
-        r"(\buntil\b[^.?!\n]{0,60}\b(?:ships?|shipped|merged?|lands?|landed|released?|done|finished|complete[d]?|"
-        r"redesign|launch(?:es|ed)?|v?\d+(?:\.\d+)*)\b|"
-        r"\bdo\s*n[o']t\s+touch\b[^.?!\n]{0,80}\buntil\b|\bleave\b[^.?!\n]{0,60}\balone\b|"
-        r"\bfor now\b|\btemporarily\b)", re.I)),
+        r"(\buntil\b[^.?!\n]{3,80}|\bdo\s*n[o']t\s+touch\b|\bdon'?t\s+(?:change|edit|modify|refactor|delete)\b[^.?!\n]{0,80}|"
+        r"\bleave\b[^.?!\n]{0,60}\balone\b|\b(?:frozen|freeze|off[- ]limits|hands off|read-only|on hold)\b|"
+        r"\bfor now\b|\btemporarily\b|\btill\s+\w+|\bbefore\s+(?:the\s+)?(?:launch|release|redesign)\b)", re.I)),
     ("correction", re.compile(
-        r"(\binstead of\b|\bthat'?s wrong\b|\bno,\s*(?:use|it'?s|we|that)|\bnot that one\b|"
+        r"(\binstead of\b|\bthat'?s wrong\b|\bno,\s*(?:use|it'?s|we|that)|\bnot that one\b|\brather than\b|"
         r"\bactually,?\s+(?:use|we|it'?s|the)\b|\byou should(?:n'?t)? have\b)", re.I)),
 ]
 
@@ -286,8 +299,8 @@ def _anchors_for(fix):
 
 def _learn(store, failed, error, fix):
     """Save the verified pair as a command rule. Returns the store Result or None."""
-    if firewall.scan("\n".join((failed, fix, error)), store.project):
-        return None  # never build a rule out of text that contains a secret
+    if _secret_in(store, failed, fix, error):
+        return None  # never build a rule out of text that contains a secret or a secret-named flag
     failed, fix = common.scrub_paths(failed, store.project), common.scrub_paths(fix, store.project)
     error = common.scrub_paths(error, store.project)  # rule files are shared: no personal paths
     pat = _pattern_for(failed, fix)
@@ -322,13 +335,23 @@ def _bash(payload):
     return cmd if isinstance(cmd, str) and cmd.strip() else None
 
 
+def _secret_in(store, *texts):
+    """True if any text holds a secret, or a command puts something in a secret-named flag or variable."""
+    return any(firewall.scan(t, store.project) or firewall.has_secret_slot(t) for t in texts if t)
+
+
 def _remember_failure(store, cmd, text, sid):
+    # scrub before anything is stored: pending_failures never holds a raw secret
+    full = full_cmd(cmd)
+    secret = _secret_in(store, full, text)
+    clean_full, _ = firewall.redact(full, store.project)
+    clean_text, _ = firewall.redact(text or "", store.project)
+
     def work(st):
         lst = st.setdefault("pending_failures", {}).setdefault(sid, [])
-        full = full_cmd(cmd)
-        lst[:] = [p for p in lst if p.get("cmd") != full]
-        lst.append({"cmd": full, "error": common.short_error(common.scrub_paths(text, store.project)), "age": 0,
-                    "inv": bool(_INVOCATION.search(text or ""))})
+        lst[:] = [p for p in lst if p.get("cmd") != clean_full]
+        lst.append({"cmd": clean_full, "error": common.short_error(common.scrub_paths(clean_text, store.project)),
+                    "age": 0, "inv": bool(_INVOCATION.search(text or "")), "secret": secret})
         del lst[:-MAX_PENDING]
     store.mutate_state(work)
 
@@ -371,13 +394,15 @@ def record_success(store, payload, sid):
     def work(st):
         lst = st.get("pending_failures", {}).get(sid, [])
         full = full_cmd(cmd)
+        clean_full, _ = firewall.redact(full, store.project)
         learned = None
         for p in reversed(lst):
-            if p["cmd"] == full:  # the same command now works: a retry, nothing to learn
+            if p["cmd"] in (full, clean_full):  # the same command now works: a retry, nothing to learn
                 lst.remove(p)
                 break
             if related(p["cmd"], cmd, bool(p.get("inv"))):
-                learned = _learn(store, p["cmd"], p.get("error", ""), cmd)
+                if not (p.get("secret") or _secret_in(store, cmd)):
+                    learned = _learn(store, p["cmd"], p.get("error", ""), cmd)
                 lst.remove(p)
                 break
         for p in lst:

@@ -4,6 +4,7 @@ import unittest
 
 import helpers
 import common
+import claudemd
 import enforce
 import store
 from helpers import TODAY, rule_fields
@@ -163,6 +164,144 @@ class Reminders(Base):
         self.rule("plain", "Prefer small commits.")
         self.assertIsNone(self.bash("git commit"))
         self.assertFalse(self.exists(".claude/memory/state.json"))
+
+
+class ClaudeMdProhibitions(Base):
+    """A rule that exists only as a sentence in CLAUDE.md: remind once, then promote it to a block rule."""
+    FORCE = "git push origin main --force"
+
+    def setUp(self):
+        super().setUp()
+        self.write("CLAUDE.md", "# Notes\n- Never run `git push --force`; use `--force-with-lease` instead.\n"
+                                "- Don't use npm, use pnpm instead.\n- Do not run db:reset in shared environments.\n"
+                                "- Never use tabs in Makefiles.\n")
+
+    def test_remind_then_promote_then_deny_without_polluting_memory(self):
+        out = self.bash(self.FORCE)
+        ctx = context(out)
+        self.assertIsNone(decision(out))
+        self.assertIn("CLAUDE.md:2", ctx)
+        self.assertIn("--force-with-lease", ctx)
+        self.assertIn("reminder", ctx)
+        self.assertEqual(self.s.load_state()["claudemd"]["claudemd-git-push-force"]["violations"], 1)
+        self.assertEqual(self.s.list_rules(), [])  # never broken twice: nothing written to .claude/memory/scoped
+        self.assertFalse(self.exists(".claude/memory/scoped"))
+
+        out = self.bash(self.FORCE)  # the second time
+        self.assertEqual(decision(out), "deny")
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        for part in ["CLAUDE.md:2", "--force-with-lease", "claudemd-git-push-force", "already broken once"]:
+            self.assertIn(part, reason)
+        rule = self.s.get("claudemd-git-push-force")
+        self.assertEqual((rule.meta["source"], rule.meta["enforce"], rule.meta["scope"]), ("claudemd", "block", "command"))
+        self.assertEqual(rule.meta["instead"], "--force-with-lease")
+        self.assertEqual(rule.body, "Never run `git push --force`; use `--force-with-lease` instead.")  # no bullet marker
+        self.assertNotIn("..", self.s.get("claudemd-git-push-force").meta["why"])
+        self.assertTrue(self.exists(".claude/memory/scoped/claudemd-git-push-force.md"))
+
+        out = self.bash(self.FORCE)  # from now on an ordinary block rule
+        self.assertEqual(decision(out), "deny")
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("Blocked by project rule `claudemd-git-push-force`", reason)
+        self.assertNotIn("..", reason)
+
+    def test_violations_count_across_sessions(self):
+        self.assertIsNone(decision(self.bash(self.FORCE, sid="one")))
+        self.assertEqual(decision(self.bash(self.FORCE, sid="two")), "deny")
+
+    def test_only_real_breaches_match(self):
+        for cmd in ["git push --force-with-lease", "echo git push --force", "git status", "pnpm install", "npx jest",
+                    "pnpm run db:seed", "git push origin main"]:
+            self.assertIsNone(self.bash(cmd), cmd)
+        self.assertFalse(self.exists(".claude/memory/state.json"))  # nothing breached: nothing written
+
+    def test_known_tools_and_nested_commands(self):
+        ctx = context(self.bash("cd web && npm install left-pad"))
+        self.assertIn("CLAUDE.md:3", ctx)
+        self.assertIn("Instead: pnpm", ctx)
+
+    def test_script_names_match_inside_other_commands(self):
+        self.write("CLAUDE.md", "Do not run db:reset in shared environments.\n")
+        self.assertIn("CLAUDE.md:1", context(self.bash("npm run db:reset")))
+
+    def test_sentences_that_are_not_commands_are_ignored(self):
+        self.write("CLAUDE.md", "Never use tabs in Makefiles.\nNever open, change or delete an earlier entry.\n"
+                                "Avoid using lodash.\nNever commit secrets.\n")
+        self.assertIsNone(self.bash("make tabs"))
+        self.assertIsNone(self.bash("npm install lodash"))
+        self.assertEqual(claudemd.prohibitions(self.dir), [])
+
+    def test_fenced_code_and_comments_are_skipped(self):
+        self.write("CLAUDE.md", "```\nnever run `rm -rf /`\n```\n<!-- never run `make clean` -->\n")
+        self.assertEqual(claudemd.prohibitions(self.dir), [])
+
+    def test_a_promoted_rule_is_not_proposed_for_removal_from_claude_md(self):
+        self.bash(self.FORCE)
+        self.bash(self.FORCE)
+        props = claudemd.scan(self.dir, self.s.list_rules())
+        self.assertEqual([p for p in props if p["kind"] in ("duplicate", "contradiction")], [])
+
+    def test_no_claude_md_means_nothing_happens(self):
+        os.unlink(os.path.join(self.dir, "CLAUDE.md"))
+        self.assertIsNone(self.bash(self.FORCE))
+        self.assertFalse(self.exists(".claude"))
+
+    def test_plugin_rules_and_claude_md_reminders_are_merged(self):
+        self.rule("compose", "Use the dev compose file when you git push.", scope="command",
+                  match={"tool": "Bash", "pattern": "git push"})
+        ctx = context(self.bash(self.FORCE))
+        self.assertIn("[compose]", ctx)
+        self.assertIn("CLAUDE.md:2", ctx)
+
+    def test_only_bash_is_considered(self):
+        self.assertIsNone(self.pre("Edit", file_path=self.dir + "/a", new_string="git push --force"))
+
+    def test_prohibition_table(self):
+        self.write("CLAUDE.md", "- Never run `git push --force`; use `--force-with-lease` instead.\n"
+                                "- You must not use --no-verify on commits.\n- Do not run db:reset in shared environments.\n"
+                                "- Never run rm -rf node_modules without asking.\n- Don't use npm, use pnpm instead.\n")
+        got = {p["id"]: (p["what"], p["alt"]) for p in claudemd.prohibitions(self.dir)}
+        self.assertEqual(got, {
+            "claudemd-git-push-force": ("git push --force", "--force-with-lease"),
+            "claudemd-no-verify": ("--no-verify", None),
+            "claudemd-db-reset": ("db:reset", None),
+            "claudemd-rm-rf-node-modules": ("rm -rf node_modules", None),
+            "claudemd-npm": ("npm", "pnpm"),
+        })
+
+
+class PathScopedBash(Base):
+    """A path-scoped rule that matches a Bash command fires only where the command works or points."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("web/index.html", "x")
+        self.write("api/main.py", "x")
+        self.rule("web-build", "Never run npm run build for web; use make web.", scope="path", paths=["web/**"],
+                  enforce="block", match={"tool": "Bash", "pattern": r"npm.* run build"}, instead="make web")
+
+    def go(self, cmd, cwd=None):
+        return enforce.pre_tool_use(self.s, {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd or self.dir}, "s")
+
+    def test_fires_when_the_cwd_is_inside_the_paths(self):
+        self.assertEqual(decision(self.go("npm run build", cwd=self.dir + "/web")), "deny")
+
+    def test_fires_when_the_command_cds_or_points_into_the_paths(self):
+        self.assertEqual(decision(self.go("cd web && npm run build")), "deny")
+        self.assertEqual(decision(self.go("npm --prefix web run build")), "deny")
+        self.assertEqual(decision(self.go("npm run build --prefix=web")), "deny")
+
+    def test_does_not_fire_elsewhere(self):
+        self.assertIsNone(self.go("npm run build", cwd=self.dir + "/api"))
+        self.assertIsNone(self.go("npm run build"))  # project root, nothing names web/
+        self.assertIsNone(self.go("cd api && npm run build"))
+        self.assertIsNone(self.go("npm run build", cwd="/somewhere/else"))
+        self.assertFalse(self.exists(".claude/memory/state.json"))
+
+    def test_global_and_command_scoped_rules_are_unaffected(self):
+        self.rule("g", "Never run npm run lint here.", scope="command", enforce="block",
+                  match={"tool": "Bash", "pattern": "npm run lint"})
+        self.assertEqual(decision(self.go("npm run lint", cwd=self.dir + "/api")), "deny")
 
 
 class Prohibition(Base):

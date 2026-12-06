@@ -32,22 +32,51 @@ def git(project, *args, timeout=3):
     return p.stdout if p.returncode == 0 else None
 
 
-def moved_to(project, rel):
-    """Where git history says `rel` was renamed to (and still exists), else None."""
+def _renames(project):
+    """(old, new) renames, newest first: staged but uncommitted ones (`git mv`), then committed history.
+    Paths are relative to the project folder."""
+    prefix = (git(project, "rev-parse", "--show-prefix") or "").strip()
+    pairs = []
+
+    def rel(p):
+        p = p.strip().strip('"')
+        return p[len(prefix):] if prefix and p.startswith(prefix) else p
+
+    st = git(project, "status", "--porcelain", "--untracked-files=no")
+    for line in (st or "").splitlines():
+        if len(line) > 3 and "R" in line[:2] and " -> " in line[3:]:
+            old, new = line[3:].split(" -> ", 1)
+            pairs.append((rel(old), rel(new)))
     out = git(project, "log", "--diff-filter=R", "-M", "--name-status", "--format=", "--relative", "-n", "300")
-    if not out:
-        return None
-    renames = {}
-    for line in out.splitlines():
+    for line in (out or "").splitlines():
         parts = line.split("\t")
         if len(parts) == 3 and parts[0].startswith("R"):
-            renames.setdefault(parts[1], parts[2])  # newest first: keep the most recent rename of a path
+            pairs.append((parts[1], parts[2]))
+    return pairs
+
+
+def moved_to(project, rel):
+    """Where git says `rel` (a file or a folder) went, if it still exists there: committed or staged renames."""
+    rel = rel.rstrip("/")
+    pairs = _renames(project)
+    if not pairs:
+        return None
+    renames = {}
+    for old, new in pairs:
+        renames.setdefault(old, new)  # newest first: keep the most recent rename of a path
     cur, seen = rel, set()
     while cur in renames and cur not in seen:
         seen.add(cur)
         cur = renames[cur]
     if cur != rel and os.path.exists(os.path.join(project, cur)):
         return cur
+    for old, new in pairs:  # a folder: its files were renamed one by one
+        if old.startswith(rel + "/"):
+            suffix = old[len(rel) + 1:]
+            if new.endswith("/" + suffix):
+                folder = new[: -(len(suffix) + 1)]
+                if os.path.isdir(os.path.join(project, folder)):
+                    return folder
     return None
 
 
