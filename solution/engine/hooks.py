@@ -100,17 +100,11 @@ def stop(store, payload, sid):
 
 # ------------------------------------------------------------------ dispatch
 
-def _post_tool_use(store, payload, sid):
-    if common.looks_failed(payload.get("tool_response")):
-        return capture.record_failure(store, payload, sid)
-    return capture.record_success(store, payload, sid)
-
-
 HANDLERS = {
     "sessionstart": session_start,
     "userpromptsubmit": capture.prompt_submit,
     "pretooluse": enforce.pre_tool_use,
-    "posttooluse": _post_tool_use,
+    "posttooluse": capture.post_tool_use,
     "posttoolusefailure": capture.record_failure,
     "stop": stop,
 }

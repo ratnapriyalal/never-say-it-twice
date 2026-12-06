@@ -14,7 +14,7 @@ session summary or nudge). Shortened below as `nsit`.
 ## 1. Look first, then write
 
 Run `nsit rule list`. If a rule already covers the topic, **update it** (same `--id` or `--topic`)
-instead of adding a second one. A new rule on the same topic replaces the old one automatically.
+instead of adding a second one. A new rule on the same topic replaces the old one automatically, and so does one that contradicts a rule with the same `--paths`, command pattern or keywords (the CLI says so). Still prefer `rule update <id>`.
 
 ## 2. Capture it
 

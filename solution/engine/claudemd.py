@@ -20,13 +20,6 @@ _NPM = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+run\s+([\w:.-]+)")
 _MAKE = re.compile(r"^make\s+([A-Za-z0-9_.-]+)")
 _NEG_LINE = re.compile(r"\b(never|don'?t|do not|avoid|stop using|no longer|not)\b", re.I)
 _POS_LINE = re.compile(r"\b(always|use|run|prefer|must|should|we use|we run)\b", re.I)
-_FORBID = [
-    re.compile(r"(?:never|don'?t|do not|avoid|stop using)\s+(?:use\s+|using\s+|run\s+|running\s+)?`?([^`.,;\n]{2,60}?)`?(?=[.,;\n]|\s+instead|\s+and\s|\s+(?:for|in|here|when|on|to|at|with|anywhere)\b|$)", re.I),
-    re.compile(r"(?:use|run)\s+`?[^`.,;\n]{2,60}?`?,?\s+instead of\s+`?([^`.,;\n]{2,60}?)`?(?=[.,;\n]|$)", re.I),
-]
-_PREFER = [
-    re.compile(r"(?:always\s+use|always\s+run|use|run)\s+`?([^`.,;\n]{2,60}?)`?,?(?=\s+instead|[.,;\n]|\s+(?:for|in|here|when|on|to|at|with|anywhere)\b|$)", re.I),
-]
 
 
 def _norm(s):
@@ -67,19 +60,7 @@ def _read_lines(project):
 # ---------------------------------------------------------- rule facts
 
 def _facts(rule):
-    forbid, prefer = set(), set()
-    body = " ".join(rule.body.split())
-    for rx in _FORBID:
-        for m in rx.finditer(body):
-            forbid.add(m.group(1).strip().lower())
-    for rx in _PREFER:
-        for m in rx.finditer(body):
-            t = m.group(1).strip().lower()
-            if t not in forbid:
-                prefer.add(t)
-    if rule.meta.get("instead"):
-        prefer.add(rule.meta["instead"].strip().lower())
-    return {t for t in forbid if len(t) >= 3}, {t for t in prefer if len(t) >= 3}
+    return common.facts_from_text(rule.body, rule.meta.get("instead"))
 
 
 def _mentions(line_l, term):

@@ -197,8 +197,52 @@ def scrub_paths(text, project=None):
 
 
 def short_error(text, n=140):
+    """The most informative line of an error: skip npm's `> script` echo lines and bare exit codes."""
     lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
-    lines = [l for l in lines if not re.match(r"^Exit code \d+$", l, re.I)]
+    lines = [l for l in lines if not re.match(r"^Exit code \d+$", l, re.I) and not l.startswith((">", "$"))]
     pick = next((l for l in lines if re.search(r"error|fail|not found|cannot|can't|no such|denied|missing|unable",
                                                l, re.I)), lines[0] if lines else "")
     return clip(pick, n)
+
+
+# ---------------------------------------------------------------- what a rule says to avoid / prefer
+
+_CUT = r"\s+(?:for|in|here|when|on|to|at|with|anywhere)\b"
+_FORBID = [
+    re.compile(r"(?:never|don'?t|do not|avoid|stop using)\s+(?:use\s+|using\s+|run\s+|running\s+)?`?([^`.,;\n]{2,60}?)`?"
+               r"(?=[.,;\n]|\s+instead|\s+and\s|" + _CUT + r"|$)", re.I),
+    re.compile(r"(?:use|run)\s+`?[^`.,;\n]{2,60}?`?,?\s+instead of\s+`?([^`.,;\n]{2,60}?)`?(?=[.,;\n]|" + _CUT + r"|$)", re.I),
+    re.compile(r",?\s+not\s+(?:use\s+|using\s+)?`?([^`.,;\n]{2,60}?)`?(?=[.,;\n]|" + _CUT + r"|$)", re.I),
+]
+_PREFER = [
+    re.compile(r"(?:always\s+use|always\s+run|use|run)\s+`?([^`.,;\n]{2,60}?)`?,?(?=\s+instead|[.,;\n]|" + _CUT + r"|$)", re.I),
+]
+
+
+def facts_from_text(body, instead=""):
+    """(forbidden terms, preferred terms) a rule's text states, lowercased."""
+    forbid, prefer = set(), set()
+    text = " ".join((body or "").split())
+    for rx in _FORBID:
+        for m in rx.finditer(text):
+            forbid.add(m.group(1).strip().lower())
+    for rx in _PREFER:
+        for m in rx.finditer(text):
+            t = m.group(1).strip().lower()
+            if t not in forbid:
+                prefer.add(t)
+    if instead:
+        prefer.add(instead.strip().lower())
+    return {t for t in forbid if len(t) >= 3}, {t for t in prefer if len(t) >= 3}
+
+
+def mentions(text, term):
+    return re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(term), (text or "").lower()) is not None
+
+
+def contradicts(old_body, old_instead, new_body, new_instead):
+    """Does the new text forbid something the old text prescribes (or the reverse)?"""
+    fo, po = facts_from_text(old_body, old_instead)
+    fn, pn = facts_from_text(new_body, new_instead)
+    return (any(t not in fo and mentions(old_body, t) for t in fn)
+            or any(t not in fn and mentions(new_body, t) for t in fo))

@@ -9,6 +9,7 @@ that pair is a verified fix and becomes a command-scoped rule (source: failure).
 """
 import difflib
 import re
+import shlex
 
 import common
 import firewall
@@ -89,10 +90,65 @@ _TRIVIAL = {"ls", "cat", "cd", "echo", "pwd", "head", "tail", "grep", "rg", "fin
             "type", "test", "true", "false", "sleep", "open", "mkdir", "touch", "rm", "cp", "mv", "clear", "date",
             "diff", "sort", "uniq", "tree", "stat", "file", "less", "more", "kill", "ps", "export", "source"}
 _PREFIX = re.compile(r"^(?:\s*cd\s+\S+\s*&&\s*|\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+|\s*(?:sudo|time|nice)\s+)")
+_CD = re.compile(r"^\s*cd\s+(\S+)\s*&&")
+
+# What a command is *for*. Two commands in the same tool family with the same intent are the same
+# job done two ways, so a failure followed by a success is a fix, whatever flags or pipes come along.
+_FAMILY = {"npm": "node", "yarn": "node", "pnpm": "node", "bun": "node", "npx": "node", "pnpx": "node",
+           "python": "py", "python3": "py", "py": "py", "pytest": "py", "pip": "py", "pip3": "py", "poetry": "py",
+           "uv": "py", "pipenv": "py", "tox": "py", "nox": "py"}
+_RECOGNISED = {"node", "py", "make", "cargo", "go", "mvn", "gradle", "gradlew", "dotnet", "rake", "bundle",
+               "composer", "mix", "deno"}
+_INTENT_WORDS = {
+    "test": ("test", "tests", "testing", "spec", "specs", "jest", "vitest", "mocha", "pytest", "unittest", "e2e",
+             "cypress", "playwright"),
+    "build": ("build", "compile", "bundle", "dist", "package", "tsc", "webpack"),
+    "lint": ("lint", "eslint", "ruff", "flake8", "pylint"),
+    "format": ("fmt", "format", "prettier", "black", "isort"),
+    "typecheck": ("typecheck", "types", "mypy", "pyright"),
+    "install": ("install", "ci", "i", "add", "sync", "bootstrap", "setup"),
+    "run": ("start", "serve", "dev", "run", "watch", "preview"),
+    "deploy": ("deploy", "release", "publish"),
+    "migrate": ("migrate", "migration", "migrations", "db"),
+}
+_WORD2INTENT = {w: k for k, ws in _INTENT_WORDS.items() for w in ws}
+# errors that mean "this was invoked wrongly" (wrong path, script, module, tool): then even a fix that
+# differs only in an operand is a real fix. A failing test run is not that.
+_INVOCATION = re.compile(
+    r"no such file|can't open file|cannot open|not found|cannot find|missing script|enoent|no such (?:command|module)"
+    r"|unknown (?:command|option|script)|is not recognized|no rule to make target|permission denied"
+    r"|modulenotfounderror|importerror|usage:", re.I)
+_FAIL_MARK = re.compile(
+    r"^\s*(?:npm (?:ERR!|error)|error\b|fatal:|FAIL\b|FAILED\b|Traceback \(most recent call last\)|make: \*\*\*)"
+    r"|\b(?:ModuleNotFoundError|ImportError|Cannot find module|command not found|No such file or directory"
+    r"|Missing script|ELIFECYCLE|Exit code [1-9])\b", re.I | re.M)
+
+
+def clean_cmd(cmd):
+    """The command up to the first unquoted pipe, redirect or `;`: what it is, not where its output goes."""
+    s, out, q = cmd or "", [], None
+    for i, c in enumerate(s):
+        if q:
+            out.append(c)
+            if c == q and s[i - 1] != "\\":
+                q = None
+        elif c in "'\"":
+            q = c
+            out.append(c)
+        elif c in "|>;" or (c == "2" and s[i:i + 2] == "2>" and (i == 0 or s[i - 1] == " ")) or s[i:i + 2] == "&>":
+            break
+        else:
+            out.append(c)
+    return "".join(out).rstrip()
+
+
+def has_pipe(cmd):
+    """True when an unquoted pipe or `||` could be hiding the real exit code."""
+    return clean_cmd(cmd) != (cmd or "").rstrip() and bool(re.search(r"(?<![\\'\"])\|", cmd or ""))
 
 
 def full_cmd(cmd):
-    return " ".join((cmd or "").split())[:300]
+    return " ".join(clean_cmd(cmd).split())[:300]
 
 
 def strip_prefix(cmd):
@@ -115,11 +171,95 @@ def _program(core):
     return core.split(" ", 1)[0].rsplit("/", 1)[-1] if core else ""
 
 
-def related(failed, fixed):
-    a, b = core_cmd(failed), core_cmd(fixed)
-    if not a or not b or _program(a) in _TRIVIAL or _program(b) in _TRIVIAL:
+def _intent_of(word):
+    return _WORD2INTENT.get(re.split(r"[:_./-]", (word or "").lower())[0])
+
+
+def _split(c):
+    try:
+        return shlex.split(c)
+    except ValueError:
+        return c.split()
+
+
+class Parsed:
+    def __init__(self, prog, family, intent, form):
+        self.prog, self.family, self.intent, self.form = prog, family, intent, form
+
+    @property
+    def recognised(self):
+        return self.intent in _INTENT_WORDS
+
+
+def parse(cmd):
+    """(program, tool family, intent, form) of a command, or None. `form` ignores operands such as test files,
+    so `pytest a.py` and `pytest b.py` share a form, while `npm test` and `npm run test:unit` do not."""
+    m = _CD.match(full_cmd(cmd))
+    cd = m.group(1) if m else ""
+    toks = _split(strip_prefix(cmd))
+    if not toks:
+        return None
+    prog = toks[0].rsplit("/", 1)[-1]
+    fam = _FAMILY.get(prog, prog)
+    rest = toks[1:]
+    flags = frozenset(t for t in rest if t.startswith("-"))
+    non = [t for t in rest if not t.startswith("-")]
+    head, sub, intent = re.sub(r"^(?:python3?|py)$", "python", prog), "", None
+    if fam == "node":
+        if prog in ("npx", "pnpx"):
+            sub = non[0] if non else ""
+        elif non and non[0] in ("run", "run-script", "exec", "x", "dlx"):
+            sub = non[1] if len(non) > 1 else ""
+        else:
+            sub = non[0] if non else ""
+        intent = _intent_of(sub) or sub
+    elif fam == "py":
+        if prog in ("pytest", "tox", "nox"):
+            intent = "test"
+        elif "-m" in rest and rest.index("-m") + 1 < len(rest):
+            sub = "-m " + rest[rest.index("-m") + 1]
+            intent = _intent_of(rest[rest.index("-m") + 1]) or rest[rest.index("-m") + 1]
+        elif prog in ("poetry", "uv", "pipenv") and non[:1] == ["run"] and len(non) > 1:
+            sub = non[1]
+            intent = _intent_of(sub) or sub
+        elif prog in ("pip", "pip3", "poetry", "uv", "pipenv"):
+            sub = non[0] if non else ""
+            intent = _intent_of(sub) or sub
+        else:  # python script.py: the script path is part of what the command is
+            sub = non[0] if non else ""
+            intent = "run"
+    else:
+        sub = non[0] if non else ""
+        intent = _intent_of(sub) or sub
+    return Parsed(prog, fam, intent, (cd, head, sub, flags))
+
+
+def related(failed, fixed, invocation_error=False):
+    """Is `fixed` the same job as `failed`, done differently? Same tool family and intent, and it must differ
+    in form (script, flags, program, directory), unless the failure was an invocation error."""
+    a, b = parse(failed), parse(fixed)
+    if not a or not b or a.prog in _TRIVIAL or b.prog in _TRIVIAL or a.family != b.family:
         return False
-    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.55
+    if not a.intent or a.intent != b.intent:
+        if a.recognised or b.recognised or a.family in _RECOGNISED:
+            return False  # lint is not test; install is not build
+        return difflib.SequenceMatcher(None, core_cmd(failed), core_cmd(fixed)).ratio() >= 0.8
+    if a.form == b.form:
+        return invocation_error
+    return True
+
+
+def masked_failure(cmd, resp):
+    """A build/test/lint command piped through tail/grep exits 0 even when it failed. Judge by its output,
+    but only for commands whose intent we recognise, so `git log | head` is never mistaken for a failure."""
+    if not has_pipe(cmd):
+        return None
+    p = parse(cmd)
+    if not p or p.prog in _TRIVIAL or not (p.recognised or p.family in _RECOGNISED):
+        return None
+    text = common.response_text(resp)
+    tail = "\n".join(text.splitlines()[-40:])
+    return text if _FAIL_MARK.search(tail) else None
 
 
 def _pattern_for(failed, fix):
@@ -162,7 +302,7 @@ def _learn(store, failed, error, fix):
         "why": "Learned from a failure in this project: %s. The fix was verified in the same session." % err,
         "scope": "command",
         "match": {"tool": "Bash", "pattern": pat},
-        "instead": x_full,
+        "instead": common.clip(x_full, 200),
         "source": "failure",
         "enforce": "remind",
         "anchors": _anchors_for(fix),
@@ -182,28 +322,45 @@ def _bash(payload):
     return cmd if isinstance(cmd, str) and cmd.strip() else None
 
 
+def _remember_failure(store, cmd, text, sid):
+    def work(st):
+        lst = st.setdefault("pending_failures", {}).setdefault(sid, [])
+        full = full_cmd(cmd)
+        lst[:] = [p for p in lst if p.get("cmd") != full]
+        lst.append({"cmd": full, "error": common.short_error(common.scrub_paths(text, store.project)), "age": 0,
+                    "inv": bool(_INVOCATION.search(text or ""))})
+        del lst[:-MAX_PENDING]
+    store.mutate_state(work)
+
+
 def record_failure(store, payload, sid):
     """PostToolUseFailure (and PostToolUse payloads that describe an error)."""
     cmd = _bash(payload)
     if cmd is None or payload.get("is_interrupt"):
         return None
-    if payload.get("hook_event_name") == "PostToolUseFailure" or "error" in payload:
-        text = payload.get("error") if isinstance(payload.get("error"), str) else common.response_text(payload.get("tool_response"))
-    else:
-        text = common.response_text(payload.get("tool_response"))
-
-    def work(st):
-        lst = st.setdefault("pending_failures", {}).setdefault(sid, [])
-        full = full_cmd(cmd)
-        lst[:] = [p for p in lst if p.get("cmd") != full]
-        lst.append({"cmd": full, "error": common.short_error(common.scrub_paths(text, store.project)), "age": 0})
-        del lst[:-MAX_PENDING]
-    store.mutate_state(work)
+    err = payload.get("error")
+    text = err if isinstance(err, str) else common.response_text(payload.get("tool_response"))
+    _remember_failure(store, cmd, text, sid)
     return None
 
 
+def post_tool_use(store, payload, sid):
+    """PostToolUse on Bash: a real failure, a failure hidden behind a pipe, or a success."""
+    cmd = _bash(payload)
+    if cmd is None:
+        return None
+    resp = payload.get("tool_response")
+    if common.looks_failed(resp):
+        return record_failure(store, payload, sid)
+    masked = masked_failure(cmd, resp)
+    if masked is not None:
+        _remember_failure(store, cmd, masked, sid)
+        return None
+    return record_success(store, payload, sid)
+
+
 def record_success(store, payload, sid):
-    """PostToolUse on Bash: a similar command succeeding after a failure is a verified fix."""
+    """A similar command succeeding after a failure is a verified fix."""
     cmd = _bash(payload)
     if cmd is None:
         return None
@@ -219,7 +376,7 @@ def record_success(store, payload, sid):
             if p["cmd"] == full:  # the same command now works: a retry, nothing to learn
                 lst.remove(p)
                 break
-            if related(p["cmd"], cmd):
+            if related(p["cmd"], cmd, bool(p.get("inv"))):
                 learned = _learn(store, p["cmd"], p.get("error", ""), cmd)
                 lst.remove(p)
                 break

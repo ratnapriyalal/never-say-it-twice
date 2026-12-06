@@ -109,6 +109,53 @@ class TaskScoped(Base):
         self.assertIn("more rule(s) not shown", t)
 
 
+PAIRS = [
+    ("npm test", "npm run test:unit"), ("pytest", "python3 -m pytest"), ("yarn test", "pnpm test"),
+    ("make test", "make test-unit"), ("npm test", "npm run test:unit -- --ci --reporters=default"),
+    ("npm test", "npm run test:unit 2>&1 | tail -20"), ("pytest tests/", "python3 -m pytest tests/ -x"),
+    ("npm run build", "npm run build:prod"), ("npm test", "cd web && npm test"), ("cargo test", "cargo test --lib"),
+    ("git push", "git push -u origin main"), ("docker compose up", "docker compose -f dev.yml up"),
+    ("npm test 2>&1 | tail -5", "npm run test:unit"), ("poetry run pytest", "python -m pytest -q"),
+    ("npx jest", "npm test"),
+]
+NOT_PAIRS = [
+    ("npm install", "npm run build"), ("npm run lint", "npm run test"), ("npm test", "npm install"),
+    ("git commit -m 'a'", "git commit -m 'b'"), ("git add x", "git add y"),
+    ("pytest tests/a.py", "pytest tests/b.py"),  # a failing test is not a wrong invocation
+    ("cargo build", "cargo test"), ("make test", "npm test"), ("go test ./...", "cargo test"),
+    ("ls x", "ls"), ("git log", "git status"), ("go test ./...", "go test ./pkg/..."),
+]
+
+
+class Pairing(Base):
+    def test_commands_in_the_same_family_and_intent_pair(self):
+        for a, b in PAIRS:
+            self.assertTrue(capture.related(a, b), "%s -> %s" % (a, b))
+
+    def test_different_intent_or_family_or_mere_operands_do_not_pair(self):
+        for a, b in NOT_PAIRS:
+            self.assertFalse(capture.related(a, b), "%s -> %s" % (a, b))
+
+    def test_an_invocation_error_makes_an_operand_change_a_fix(self):
+        self.assertFalse(capture.related("pytest tests/a.py", "pytest tests/b.py"))
+        self.assertTrue(capture.related("pytest tests/a.py", "pytest tests/b.py", invocation_error=True))
+        self.assertTrue(capture.related("python app.py", "python3 src/app.py"))
+
+    def test_clean_cmd_cuts_pipes_and_redirects_but_not_quoted_ones(self):
+        self.assertEqual(capture.clean_cmd("npm test 2>&1 | tail -5"), "npm test")
+        self.assertEqual(capture.clean_cmd("make build > out.log"), "make build")
+        self.assertEqual(capture.clean_cmd('grep "a|b" file'), 'grep "a|b" file')
+        self.assertEqual(capture.clean_cmd("npm test || true"), "npm test")
+
+    def test_masked_failure_needs_a_pipe_a_known_intent_and_failure_output(self):
+        resp = {"stdout": "Error: no test specified\nnpm error Lifecycle script `test` failed", "stderr": ""}
+        self.assertIsNotNone(capture.masked_failure("npm test 2>&1 | tail -5", resp))
+        self.assertIsNone(capture.masked_failure("npm test", resp))  # no pipe: the exit code is honest
+        self.assertIsNone(capture.masked_failure("git log | head", {"stdout": "fix Error handling in parser"}))
+        self.assertIsNone(capture.masked_failure("npm test | tail", {"stdout": "12 passing"}))
+        self.assertIsNotNone(capture.masked_failure("pytest -q | tail", {"stdout": "FAILED tests/a.py::t - assert 1 == 2"}))
+
+
 class FailureToFix(Base):
     def test_failure_then_similar_success_becomes_a_verified_rule(self):
         self.assertIsNone(self.fail("npm test", "Exit code 1\nError: Cannot find module 'jest'"))
@@ -172,6 +219,46 @@ class FailureToFix(Base):
         for bad in [self.dir, "/Users/", "/home/", "someone", "/private/"]:
             self.assertNotIn(bad, text)
         self.assertIn("./src/app.py", text)
+
+    def post(self, cmd, resp, sid="s1"):
+        return capture.post_tool_use(self.s, {"tool_name": "Bash", "tool_input": {"command": cmd},
+                                              "tool_response": resp}, sid)
+
+    def test_failure_hidden_behind_a_pipe_is_still_learned(self):
+        self.post("npm test 2>&1 | tail -5", {"stdout": "> demo@1.0.0 test\n> echo 'Error: no test specified' && exit 1\n\n"
+                                                         "Error: no test specified\nnpm error code ELIFECYCLE", "stderr": ""})
+        pend = self.s.load_state()["pending_failures"]["s1"]
+        self.assertEqual(pend[0]["cmd"], "npm test")
+        self.assertEqual(pend[0]["error"], "Error: no test specified")  # not npm's echo line
+        out = self.post("npm run test:unit 2>&1 | tail -5", {"stdout": "unit tests passed", "stderr": ""})
+        self.assertIn("added command rule", out["hookSpecificOutput"]["additionalContext"])
+        r = self.rules()["cmd-npm-test"]
+        self.assertEqual(r.meta["instead"], "npm run test:unit")  # no `| tail` in the advice
+        self.assertIn("Error: no test specified", r.meta["why"])
+
+    def test_a_fix_with_flags_is_learned(self):
+        self.fail("npm test", "Exit code 1\nError: no test specified")
+        out = self.ok("npm run test:unit -- --ci --reporters=default")
+        self.assertIn("added command rule", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.rules()["cmd-npm-test"].meta["instead"], "npm run test:unit -- --ci --reporters=default")
+
+    def test_every_named_pair_becomes_a_rule_end_to_end(self):
+        for i, (a, b) in enumerate(p for p in PAIRS if "|" not in p[0] and "&&" not in p[0] and "|" not in p[1]):
+            sid = "p%d" % i
+            self.fail(a, "Exit code 1\nboom", sid=sid)
+            out = self.ok(b, sid=sid)
+            self.assertIsNotNone(out, "%s -> %s" % (a, b))
+
+    def test_successful_piped_commands_and_noisy_output_learn_nothing(self):
+        self.post("git log | head", {"stdout": "fix Error handling", "stderr": ""})
+        self.post("npm test | tail", {"stdout": "12 passing", "stderr": ""})
+        self.assertFalse(self.exists(".claude"))
+
+    def test_a_long_fix_command_is_clipped_not_dropped(self):
+        self.fail("npm test")
+        out = self.ok("npm run test:unit -- " + " ".join("--flag%d=value%d" % (i, i) for i in range(40)))
+        self.assertIsNotNone(out)
+        self.assertLessEqual(len(self.rules()["cmd-npm-test"].meta["instead"]), 200)
 
     def test_dedupe_same_topic_updates_the_rule(self):
         self.fail("npm test")

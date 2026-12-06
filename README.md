@@ -32,8 +32,8 @@ itself off and never breaks a session.
 | **Remember what was agreed, and why** | A rule is a short Markdown file with `who`, `when` and `why`. When a prompt sounds like a decision, correction or temporary rule ("we decided", "from now on", "never use", "until X ships"), a one-line nudge tells Claude to record it with the `remember` skill. Global and path rules are loaded by Claude Code at session start; task and command rules are injected when they apply. |
 | **Know when a rule stops applying** | `expires_when` is checked at every session start: `tag:<name>`, `branch_merged:<branch>`, `date:YYYY-MM-DD`, `file_exists:<path>`, `file_absent:<path>`. A met condition archives the rule. `anchors` (a file, or a script in `package.json`, `Makefile` or `pyproject.toml`) mark a rule **stale** when the code moves, with the git rename target when there is one. Path-scoped rules whose globs match nothing any more are flagged too. |
 | **Apply a rule only where it belongs** | `scope: path` uses Claude Code's own `paths:` loading. `scope: task` rules are injected when the prompt contains their keywords. `scope: command` rules are injected right before a matching Bash command. Each is injected once per session and capped at 2,000 characters. |
-| **Learn from what went wrong** | A failed Bash command is remembered for the session. When a similar command then succeeds, the pair is saved as a verified `command` rule (`source: failure`) with what failed, why, and what works. Personal paths are scrubbed from it. |
-| **Keep the instructions clean** | Saving upserts: the same `id`, `topic` or text replaces the old rule instead of adding a duplicate. Rules are size-capped (500 characters, 8 lines, 100 rules). At session start `CLAUDE.md` is scanned for missing files and scripts, lines that contradict a rule, and duplicates. These come back as concrete replace/remove proposals. |
+| **Learn from what went wrong** | A failed Bash command is remembered for the session, including one whose exit code a pipe hid (`npm test 2>&1 \| tail`), judged by its output. When a command with the same tool family and intent then succeeds (`npm test` then `npm run test:unit -- --ci`, `pytest` then `python3 -m pytest`, `make test` then `make test-unit`), the pair is saved as a verified `command` rule (`source: failure`) with what failed, why, and what works. A fix that only swaps a test file for another is not a fix, and `lint` is not `test`. Personal paths are scrubbed from the rule. |
+| **Keep the instructions clean** | Saving upserts: the same `id`, `topic` or text replaces the old rule instead of adding a duplicate. A new rule about the same thing (same `paths`, command pattern or task keywords) that forbids what the old one prescribes ("camelCase, not snake_case") replaces it too, so two contradicting rules never sit side by side. Rules are size-capped (500 characters, 8 lines, 100 rules). At session start `CLAUDE.md` is scanned for missing files and scripts, lines that contradict a rule, and duplicates. These come back as concrete replace/remove proposals. |
 | **Stop a rule being broken again** | `enforce: block` rules deny the tool call with the rule, the reason and the replacement. A reminder that names a replacement (or says never/don't/avoid) is escalated: the first match reminds, the second flips the rule to `enforce: block` and denies. |
 
 ### Extensions
@@ -119,12 +119,13 @@ CLI (also what the skill calls): `scripts/nsit rule add|update|expire|list`.
 - The first time a prohibition is matched it is a reminder and the command still runs; it is denied from the second time.
 - `branch_merged` is checked with git, so a branch that was fast-forwarded and deleted leaves no trace to detect. Use a `tag:` or `manual` condition for it.
 - Recording a conversational decision depends on Claude following the nudge; the hook cannot judge nuance and does not try.
-- Failure learning pairs *similar* commands in the same session. It skips trivial programs (`ls`, `cat`, `cd`, …).
+- Failure learning pairs commands of the same tool family and intent in the same session. It skips trivial programs (`ls`, `cat`, `cd`, …). A failure hidden behind a pipe is only noticed for build, test, lint and similar commands, and only when the output shows an error.
+- A command rule matches the command text, so `echo git push --force` trips a rule on `git push --force`.
 
 ## Develop
 
 ```bash
-python3 -B -m unittest discover -s solution/tests -t solution/tests    # 174 tests, no network
+python3 -B -m unittest discover -s solution/tests -t solution/tests    # 195 tests, no network
 claude plugin validate solution
 ./check
 ```

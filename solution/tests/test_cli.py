@@ -37,6 +37,17 @@ class Cli(helpers.TmpProject):
         self.assertIn("no active rules", self.run_cli("rule", "list")[1])
         self.assertIn("no-reset", self.run_cli("rule", "list", "--archived")[1])
 
+    def test_a_contradicting_add_says_it_replaced_the_old_rule(self):
+        self.run_cli("rule", "add", "--topic", "api naming", "--why", "legacy", "--scope", "path", "--paths", "src/api/**",
+                     "--text", "Name things in src/api/ in snake_case.")
+        rc, out, _ = self.run_cli("rule", "add", "--topic", "api casing", "--why", "frontend", "--scope", "path",
+                                  "--paths", "src/api/**", "--text", "Use camelCase instead of snake_case in src/api/.")
+        self.assertEqual(rc, 0)
+        self.assertIn("updated rule api-naming", out)
+        self.assertIn("replaced api-naming instead of adding a second rule", out)
+        rules = json.loads(self.run_cli("rule", "list", "--json")[1])
+        self.assertEqual([r["body"] for r in rules], ["Use camelCase instead of snake_case in src/api/."])
+
     def test_who_falls_back_to_git_then_project_user(self):
         subprocess.run(["git", "init", "-q"], cwd=self.dir, check=True)
         subprocess.run(["git", "config", "user.name", "Rita Git"], cwd=self.dir, check=True)

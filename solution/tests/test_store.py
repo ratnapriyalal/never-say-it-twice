@@ -112,6 +112,71 @@ class Upsert(helpers.TmpProject):
         self.assertEqual(left, [])
 
 
+class Supersede(helpers.TmpProject):
+    """A new decision that contradicts a rule about the same thing replaces it; it never sits beside it."""
+
+    def setUp(self):
+        super().setUp()
+        self.s = store.Store(self.dir)
+        self.s.upsert(base(id="api-naming", topic="api naming", scope="path", paths=["src/api/**"], who="Dave",
+                           why="legacy python services"), "Name functions and fields in src/api/ in snake_case.", D)
+
+    def active(self):
+        return {r.id: r.body for r in self.s.list_rules()}
+
+    def test_contradicting_path_rule_with_a_different_topic_replaces_the_old_one(self):
+        r = self.s.upsert(base(topic="api casing", scope="path", paths=["src/api/**"], who="Ana",
+                               why="frontend reads the JSON"), "Use camelCase instead of snake_case in src/api/.", D)
+        self.assertEqual((r.action, r.superseded), ("updated", ["api-naming"]))
+        self.assertEqual(self.active(), {"api-naming": "Use camelCase instead of snake_case in src/api/."})
+        meta = self.s.get("api-naming").meta
+        self.assertEqual((meta["who"], meta["why"]), ("Ana", "frontend reads the JSON"))
+        self.assertEqual(self.s.list_archived(), [])
+
+    def test_the_not_form_also_contradicts(self):
+        self.s.upsert(base(scope="path", paths=["src/api/**"]), "Name things in src/api/ in camelCase, not snake_case.", D)
+        self.assertEqual(list(self.active().values()), ["Name things in src/api/ in camelCase, not snake_case."])
+
+    def test_different_paths_do_not_clash(self):
+        self.s.upsert(base(id="web", scope="path", paths=["src/web/**"]), "Use camelCase instead of snake_case here.", D)
+        self.assertEqual(sorted(self.active()), ["api-naming", "web"])
+
+    def test_same_paths_but_not_contradicting_coexist(self):
+        self.s.upsert(base(id="docs", scope="path", paths=["src/api/**"]), "Every endpoint needs a docstring.", D)
+        self.assertEqual(sorted(self.active()), ["api-naming", "docs"])
+
+    def test_global_rules_have_no_subject_so_only_topic_or_text_merges_them(self):
+        self.s.upsert(base(id="g1"), "Use snake_case for database columns.", D)
+        r = self.s.upsert(base(id="g2"), "Use camelCase instead of snake_case in JSON.", D)
+        self.assertEqual((r.action, r.superseded), ("added", []))
+        self.assertIn("g1", self.active())
+
+    def test_command_and_task_subjects(self):
+        self.s.upsert(base(id="pm", scope="command", match={"tool": "Bash", "pattern": "install"}),
+                      "Use npm for installs.", D)
+        r = self.s.upsert(base(id="pm2", scope="command", match={"tool": "Bash", "pattern": "install"}),
+                          "Use pnpm instead of npm.", D)
+        self.assertEqual(r.superseded, ["pm"])
+        self.s.upsert(base(id="t1", scope="task", keywords=["billing"]), "Bill monthly with the wrapper.", D)
+        r = self.s.upsert(base(id="t2", scope="task", keywords=["billing", "invoice"]),
+                          "Never use the wrapper for billing.", D)
+        self.assertEqual(r.superseded, ["t1"])
+
+    def test_extra_contradicted_rules_are_archived_with_a_reason(self):
+        self.s.upsert(base(id="api-fields", scope="path", paths=["src/api/**"]), "Fields in src/api/ are snake_case too.", D)
+        r = self.s.upsert(base(id="new", scope="path", paths=["src/api/**"]), "Use camelCase, not snake_case.", D)
+        self.assertEqual(sorted(r.superseded), ["api-fields", "api-naming"])
+        self.assertEqual(len(self.active()), 1)
+        arch = self.s.list_archived()
+        self.assertEqual(len(arch), 1)
+        self.assertIn("superseded by", arch[0].meta["archived_reason"])
+
+    def test_update_by_id_is_not_second_guessed(self):
+        self.s.upsert(base(id="docs", scope="path", paths=["src/api/**"]), "Every endpoint needs a docstring.", D)
+        self.s.update("docs", {}, body="Use camelCase instead of snake_case.", today=D)
+        self.assertEqual(sorted(self.active()), ["api-naming", "docs"])
+
+
 class Validation(helpers.TmpProject):
     def setUp(self):
         super().setUp()

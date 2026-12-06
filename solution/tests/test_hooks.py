@@ -227,6 +227,23 @@ class Flows(Base):
         out = self.bash_ok("python -m pytest tests/ -p no:cacheprovider")
         self.assertIn("command rule", out["hookSpecificOutput"]["additionalContext"])
 
+    def test_piped_failure_then_flagged_fix_through_the_real_command(self):
+        # the exact shape a live session produced: the exit code is masked by `| tail`
+        self.hook("posttooluse", self.payload("PostToolUse", tool_name="Bash",
+                                              tool_input={"command": "npm test 2>&1 | tail -5"},
+                                              tool_response={"stdout": "Error: no test specified\nnpm error code ELIFECYCLE",
+                                                             "stderr": "", "interrupted": False}))
+        self.assertEqual(self.s.load_state()["pending_failures"]["sess-1"][0]["cmd"], "npm test")
+        out = self.bash_ok("npm run test:unit -- --ci --reporters=default")
+        self.assertIn("added command rule `cmd-npm-test`", out["hookSpecificOutput"]["additionalContext"])
+        self.assertTrue(self.exists(".claude/memory/scoped/cmd-npm-test.md"))
+
+    def test_a_piped_command_that_looks_fine_touches_nothing(self):
+        self.assertIsNone(self.hook("posttooluse", self.payload(
+            "PostToolUse", tool_name="Bash", tool_input={"command": "git log --oneline | head"},
+            tool_response={"stdout": "abc fix Error handling", "stderr": ""})))
+        self.assertFalse(self.exists(".claude"))
+
     def test_block_rule_denies_edit_and_write(self):
         self.rule("gen", "Never edit generated files.", why="they are overwritten by the build",
                   enforce="block", match={"tool": "Edit", "pattern": r"(^|/)generated/"}, instead="change the schema and run `make gen`")

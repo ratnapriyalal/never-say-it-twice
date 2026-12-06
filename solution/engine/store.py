@@ -14,6 +14,7 @@ import os
 import re
 import tempfile
 
+import common
 import firewall
 import miniyaml
 
@@ -131,8 +132,9 @@ class Rule:
 
 
 class Result:
-    def __init__(self, action, rule, redacted):
+    def __init__(self, action, rule, redacted, superseded=None):
         self.action, self.rule, self.redacted = action, rule, redacted
+        self.superseded = superseded or []  # ids of contradicted rules this save replaced or archived
 
 
 # ------------------------------------------------------------------ store
@@ -330,6 +332,20 @@ class Store:
         return body
 
     # -- writing rules
+    @staticmethod
+    def _same_subject(old, meta):
+        """Do two rules govern the same thing (same paths, same command pattern, shared task keywords)?"""
+        om = old.meta
+        if om.get("scope") != meta["scope"]:
+            return False
+        if meta["scope"] == "path":
+            return set(om.get("paths") or []) == set(meta.get("paths") or [])
+        if meta["scope"] == "command":
+            return (om.get("match") or {}).get("pattern") == (meta.get("match") or {}).get("pattern")
+        if meta["scope"] == "task":
+            return bool(set(om.get("keywords") or []) & set(meta.get("keywords") or []))
+        return False  # global rules have no subject to compare; topic or text decides
+
     def _save(self, fields, body, today, update_id=None):
         # 1. firewall first: nothing below ever sees a raw secret
         payload, labels = firewall.redact_obj({"f": fields, "body": body}, self.project, keys="reject")
@@ -356,6 +372,13 @@ class Store:
                     if _norm_text(r.body) == nb and r.meta.get("scope") == meta["scope"]:
                         target = r
                         break
+            superseded = []
+            if target is None and not update_id:
+                clash = [r for r in existing if self._same_subject(r, meta)
+                         and common.contradicts(r.body, r.meta.get("instead"), body, meta.get("instead"))]
+                if clash:  # the new decision contradicts a rule about the same thing: replace it, never keep both
+                    target = clash[0]
+                    superseded = [r.id for r in clash]
             if target is not None:
                 rid = target.id
             elif not rid:
@@ -391,8 +414,13 @@ class Store:
                     os.unlink(target.path)
                 except OSError:
                     pass
+            for other in superseded[1:]:  # more than one contradicted rule: the extras are archived
+                try:
+                    self.expire(other, "superseded by %s" % rid, today)
+                except StoreError:
+                    pass
             action = "updated" if target is not None else "added"
-            return Result(action, Rule(ordered, body, new_path, self.loc_for(meta["scope"])), labels)
+            return Result(action, Rule(ordered, body, new_path, self.loc_for(meta["scope"])), labels, superseded)
 
     def upsert(self, fields, body, today=None):
         """Add a rule, or replace the one it duplicates (same id, topic or text)."""

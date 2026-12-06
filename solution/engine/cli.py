@@ -111,6 +111,9 @@ def cmd_rule(a, project):
                 fields["who"] = store_mod.resolve_who(a.who, project)
             res = st.update(a.rule_id, {k: v for k, v in fields.items() if v is not None}, a.text)
         print("%s rule %s -> %s" % (res.action, res.rule.id, _rel(res.rule.path, project)))
+        if res.superseded:
+            print("note: this contradicted rule(s) about the same thing, so it replaced %s instead of "
+                  "adding a second rule" % ", ".join(res.superseded))
         if res.redacted:
             print("note: secret-like values were redacted before saving (%s)" % ", ".join(res.redacted))
         props = claudemd.scan(project, st.list_rules(), only=[res.rule.id])
