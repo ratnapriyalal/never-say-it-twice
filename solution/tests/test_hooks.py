@@ -74,6 +74,15 @@ class Quiet(Base):
         self.assertFalse(self.exists(".claude"))
         self.assertFalse(self.exists(".gitignore"))
 
+    def test_a_first_failed_command_writes_only_the_documented_runtime_files(self):
+        self.init_repo()
+        self.bash_fail("npm test", "Exit code 1\nboom")
+        found = sorted(os.path.relpath(os.path.join(dp, f), self.dir).replace(os.sep, "/")
+                       for dp, dns, fns in os.walk(self.dir) if ".git" not in dp.split(os.sep) for f in fns)
+        self.assertEqual(found, [".claude/memory/.lock", ".claude/memory/state.json", ".gitignore"])
+        self.assertEqual(self.read(".gitignore").count(".claude/memory/"), 3)
+        self.assertFalse(self.exists("CLAUDE.md"))
+
     def test_garbage_input_never_crashes_a_session(self):
         for raw in ["", "not json", "[]", "null", "42", '{"session_id": 7, "tool_input": 3}', "{" * 5000, "\xff\xfe"]:
             for ev in hooks.EVENTS + ("unknown-event",):

@@ -1,6 +1,7 @@
 {
   "name": "never-say-it-twice",
   "owner": { "name": "ratnapriyalal" },
+  "description": "Claude Code plugins by ratnapriyalal. never-say-it-twice gives a project a memory: decisions with who/when/why, rules that expire, scoped injection, failure learning and hard blocks.",
   "plugins": [
     {
       "name": "never-say-it-twice",

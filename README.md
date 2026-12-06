@@ -7,6 +7,14 @@ no network calls and no model calls.
 
 ## Install
 
+One command (Claude Code 2.1.275 or later adds the marketplace and installs in one step):
+
+```
+/plugin install never-say-it-twice --marketplace ratnapriyalal/never-say-it-twice
+```
+
+On an older version, add the marketplace first, then install:
+
 ```
 /plugin marketplace add ratnapriyalal/never-say-it-twice
 /plugin install never-say-it-twice --marketplace ratnapriyalal/never-say-it-twice
@@ -31,7 +39,7 @@ itself off and never breaks a session.
 |---|---|
 | **Remember what was agreed, and why** | A rule is a short Markdown file with `who`, `when` and `why`. When a prompt sounds like a decision, correction or temporary rule ("we decided", "from now on", "never use", "until X ships"), a one-line nudge tells Claude to record it with the `remember` skill. Global and path rules are loaded by Claude Code at session start; task and command rules are injected when they apply. |
 | **Know when a rule stops applying** | `expires_when` is checked at every session start: `tag:<name>`, `branch_merged:<branch>`, `date:YYYY-MM-DD`, `file_exists:<path>`, `file_absent:<path>`. A met condition archives the rule. `anchors` (a file, or a script in `package.json`, `Makefile` or `pyproject.toml`) mark a rule **stale** when the code moves, with the git rename target when there is one. Path-scoped rules whose globs match nothing any more are flagged too. |
-| **Apply a rule only where it belongs** | `scope: path` uses Claude Code's own `paths:` loading. `scope: task` rules are injected when the prompt contains their keywords. `scope: command` rules are injected right before a matching Bash command. Each is injected once per session and capped at 2,000 characters. |
+| **Apply a rule only where it belongs** | `scope: path` uses Claude Code's own `paths:` loading. `scope: task` rules are injected when the prompt contains their keywords. `scope: command` rules are injected right before a matching Bash command. Task and command rules are injected at most once per session each (a rule being broken is reminded or denied every time it matches), capped at 2,000 characters. |
 | **Learn from what went wrong** | A failed Bash command is remembered for the session, including one whose exit code a pipe hid (`npm test 2>&1 \| tail`), judged by its output. When a command with the same tool family and intent then succeeds (`npm test` then `npm run test:unit -- --ci`, `pytest` then `python3 -m pytest`, `make test` then `make test-unit`), the pair is saved as a verified `command` rule (`source: failure`) with what failed, why, and what works. A fix that only swaps a test file for another is not a fix, and `lint` is not `test`. Personal paths are scrubbed from the rule. |
 | **Keep the instructions clean** | Saving upserts: the same `id`, `topic` or text replaces the old rule instead of adding a duplicate. A new rule about the same thing (same `paths`, command pattern or task keywords) that forbids what the old one prescribes ("camelCase, not snake_case") replaces it too, so two contradicting rules never sit side by side. Rules are size-capped (500 characters, 8 lines, 100 rules). At session start `CLAUDE.md` is scanned for missing files and scripts, lines that contradict a rule, and duplicates. These come back as concrete replace/remove proposals. |
 | **Stop a rule being broken again** | `enforce: block` rules deny the tool call with the rule, the reason and the replacement. A reminder that names a replacement (or says never/don't/avoid) is escalated: the first match reminds, the second flips the rule to `enforce: block` and denies. |
@@ -44,7 +52,7 @@ itself off and never breaks a session.
 
 ## Never keeps a secret
 
-Every write goes through `firewall.py` before it touches disk: rule files, the archive, `state.json` and `.gitignore`.
+Everything the plugin saves goes through `firewall.py` before it touches disk: rule files, the archive and `state.json`. (The three `.gitignore` lines are fixed text.)
 
 - Redacts API keys, GitHub/npm/Slack/AWS/Google/Stripe tokens, JWTs, private-key blocks, bearer headers, credentials in URLs, `name=value` assignments with secret-looking names, and high-entropy tokens.
 - Reads the project's `.env` and `.env.*` files (not `.example`, `.sample`, `.template`, `.dist`) and blocks those **literal values** wherever they appear. For a secret-named key (`TOKEN`, `SECRET`, `KEY`, `PASS`, `AUTH`, `CRED`, …) every value of 4+ characters counts, including `test`. Other keys are exempt for common words (`true`, `localhost`, `production`, …) and plain port numbers.
@@ -61,7 +69,7 @@ inside the plugin folder.
 | `.claude/rules/<id>.md` | `global` and `path` rules (loaded natively by Claude Code) | commit it |
 | `.claude/memory/scoped/<id>.md` | `task` and `command` rules (injected by hooks) | commit it |
 | `.claude/memory/archive/<id>.md` | expired or retired rules, with `archived_at` and `archived_reason` | commit it |
-| `.claude/memory/state.json` | counters: sessions, violations, last use, pending failures | git-ignored |
+| `.claude/memory/state.json` | counters: sessions, violations, last use, pending failures. Created by the first saved rule or the first failed Bash command | git-ignored |
 | `.claude/memory/.lock` | lock file for concurrent hooks | git-ignored |
 | `.claude/memory/state.json.corrupt` | only if `state.json` was unreadable; set aside, not deleted | git-ignored |
 | `.gitignore` | three lines appended once for the runtime files above; nothing else in it is touched | |
@@ -69,7 +77,7 @@ inside the plugin folder.
 
 **`CLAUDE.md` is never written.** Problems in it come back as proposals in Claude's context; Claude
 shows them to you and applies one only if you accept. Rule files that are not ours (no matching `id`
-in the frontmatter) are left alone. A project with no rules is not touched at all: no folders, no files.
+in the frontmatter) are left alone. The plugin writes nothing until it has something to remember: in a project with no rules, a session writes nothing until a Bash command fails (then `state.json`, `.lock` and the `.gitignore` lines appear) or a rule is saved.
 
 A rule file:
 
@@ -96,7 +104,7 @@ Run db:seed, never db:reset.
 ## Network and model calls
 
 **None.** No network calls and no external API calls. Hooks are local Python (standard library) and read-only
-`git` commands (`tag`, `branch`, `log`, `ls-files`, `rev-parse`, `check-ignore`, `config user.name`). The plugin
+`git` commands (`tag`, `branch`, `for-each-ref`, `log`, `ls-files`, `rev-parse`, `check-ignore`, `config user.name`). The plugin
 makes no model calls of its own; the nudge only asks the Claude session you are already in to use the skill.
 
 ## How it is wired
@@ -125,7 +133,7 @@ CLI (also what the skill calls): `scripts/nsit rule add|update|expire|list`.
 ## Develop
 
 ```bash
-python3 -B -m unittest discover -s solution/tests -t solution/tests    # 195 tests, no network
+python3 -B -m unittest discover -s solution/tests -t solution/tests    # 196 tests, no network
 claude plugin validate solution
 ./check
 ```
