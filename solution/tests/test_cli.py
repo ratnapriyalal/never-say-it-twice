@@ -8,7 +8,7 @@ import helpers
 from helpers import fake
 
 ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine", "cli.py")
-WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "nsit")
+WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "nsit")
 
 
 class Cli(helpers.TmpProject):

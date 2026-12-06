@@ -1,19 +1,19 @@
 """never-say-it-twice command line.
 
   nsit [--project DIR] rule add|update|expire|list ...
-  nsit [--project DIR] hook <event>        (Phase 2: stub, reads stdin, prints nothing, exits 0)
+  nsit [--project DIR] hook <event>        (reads the hook JSON on stdin, prints the hook answer, exits 0)
 
 Rule commands exit 1 with a plain message on bad input. Hook commands always exit 0:
 a plugin must never break the person's session.
 """
 import argparse
 import os
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import firewall  # noqa: E402
+import claudemd  # noqa: E402
 import miniyaml  # noqa: E402
 import store as store_mod  # noqa: E402
 
@@ -22,19 +22,6 @@ HOOK_EVENTS = ("sessionstart", "pretooluse", "posttooluse", "posttoolusefailure"
 
 def project_dir(arg):
     return os.path.abspath(arg or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-
-
-def resolve_who(explicit, project):
-    """Name said in conversation first, then git user.name, then project-user. Never an email."""
-    who = store_mod.clean_who(explicit) if explicit else ""
-    if who and who != "project-user":
-        return who
-    try:
-        out = subprocess.run(["git", "config", "user.name"], cwd=project, capture_output=True,
-                             text=True, timeout=2).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    return store_mod.clean_who(out) if out else "project-user"
 
 
 def _anchors(items):
@@ -117,15 +104,20 @@ def cmd_rule(a, project):
         if a.action == "add":
             if not a.text:
                 raise store_mod.StoreError("--text is required")
-            fields["who"] = resolve_who(a.who, project)
+            fields["who"] = store_mod.resolve_who(a.who, project)
             res = st.upsert(fields, a.text)
         else:
             if a.who:
-                fields["who"] = resolve_who(a.who, project)
+                fields["who"] = store_mod.resolve_who(a.who, project)
             res = st.update(a.rule_id, {k: v for k, v in fields.items() if v is not None}, a.text)
         print("%s rule %s -> %s" % (res.action, res.rule.id, _rel(res.rule.path, project)))
         if res.redacted:
             print("note: secret-like values were redacted before saving (%s)" % ", ".join(res.redacted))
+        props = claudemd.scan(project, st.list_rules(), only=[res.rule.id])
+        if props:
+            print("CLAUDE.md now conflicts with this rule. Propose these edits to the person; "
+                  "do not apply them silently:")
+            print(claudemd.render(props))
         return 0
     if a.action == "expire":
         dest = st.expire(a.rule_id, a.reason)
@@ -150,9 +142,13 @@ def main(argv=None):
     ap = build_parser()
     a = ap.parse_args(argv)
     if a.cmd == "hook":
-        # Hooks never fail the session. Phase 2 wires the real handlers here.
+        # Hooks never fail the session: whatever happens, exit 0.
         try:
-            sys.stdin.read()
+            import hooks
+            raw = sys.stdin.read()
+            out = hooks.run(a.event, raw, a.project)
+            if out:
+                sys.stdout.write(out + "\n")
         except Exception:
             pass
         return 0

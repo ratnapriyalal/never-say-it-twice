@@ -1,9 +1,16 @@
+import datetime
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine"))
+
+
+def rd(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 def fake(kind):
@@ -42,6 +49,20 @@ class TmpProject(unittest.TestCase):
         with open(os.path.join(self.dir, rel), encoding="utf-8") as f:
             return f.read()
 
+    def git(self, *args):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        return subprocess.run(["git", "-c", "user.name=Tester", "-c", "user.email=tester@example.test",
+                               "-c", "commit.gpgsign=false"] + list(args), cwd=self.dir, check=True,
+                              capture_output=True, text=True, env=env).stdout
+
+    def init_repo(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "init")
+
+    def commit_all(self, msg="c"):
+        self.git("add", "-A", "--", ".", ":!.claude", ":!.gitignore")
+        self.git("commit", "-q", "-m", msg)
+
     def exists(self, rel):
         return os.path.exists(os.path.join(self.dir, rel))
 
@@ -56,3 +77,12 @@ class TmpProject(unittest.TestCase):
                 with open(os.path.join(dp, fn), "rb") as f:
                     out.append(f.read().decode("utf-8", "replace"))
         return "\n".join(out)
+
+
+TODAY = datetime.date(2026, 12, 6)
+
+
+def rule_fields(**kw):
+    f = {"who": "ana", "why": "agreed in review", "scope": "global"}
+    f.update(kw)
+    return f

@@ -92,6 +92,20 @@ def clean_who(who):
     return w[:60] or "project-user"
 
 
+def resolve_who(explicit, project):
+    """A name said in conversation first, then git user.name, then project-user. Never an email."""
+    import subprocess
+    who = clean_who(explicit) if explicit else ""
+    if who and who != "project-user":
+        return who
+    try:
+        out = subprocess.run(["git", "config", "user.name"], cwd=project, capture_output=True,
+                             text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    return clean_who(out) if out else "project-user"
+
+
 def _norm_text(s):
     return re.sub(r"\s+", " ", (s or "").casefold()).strip()
 
@@ -409,8 +423,8 @@ class Store:
                 raise StoreError("no active rule with id %s" % rid)
             reason, _ = firewall.redact(re.sub(r"\s+", " ", reason or "").strip()[:200], self.project)
             meta = dict(r.meta)
-            meta["expired"] = today.isoformat()
-            meta["expired_reason"] = reason or "expired"
+            meta["archived_at"] = today.isoformat()
+            meta["archived_reason"] = reason or "expired"
             dest, n = os.path.join(self.archive_dir, rid + ".md"), 2
             while os.path.exists(dest):
                 dest = os.path.join(self.archive_dir, "%s-%d.md" % (rid, n))
@@ -454,6 +468,16 @@ class Store:
             fn(st)
             self.save_state(st)
             return st
+
+    def mutate_state(self, fn):
+        """Run fn(state) under the lock; write only if it changed something. Returns fn's result."""
+        with self.locked():
+            st = self.load_state()
+            before = json.dumps(st, sort_keys=True)
+            out = fn(st)
+            if json.dumps(st, sort_keys=True) != before:
+                self.save_state(st)
+            return out
 
     # -- .gitignore
     def ensure_gitignored(self):

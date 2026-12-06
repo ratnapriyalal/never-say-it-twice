@@ -227,8 +227,8 @@ class Archive(helpers.TmpProject):
         self.assertEqual(self.s.list_rules(), [])
         arch = self.s.list_archived()
         self.assertEqual(len(arch), 1)
-        self.assertEqual(arch[0].meta["expired"], "2027-01-02")
-        self.assertEqual(arch[0].meta["expired_reason"], "tag v2 was released")
+        self.assertEqual(arch[0].meta["archived_at"], "2027-01-02")
+        self.assertEqual(arch[0].meta["archived_reason"], "tag v2 was released")
         self.assertEqual(arch[0].meta["who"], "ana")
         self.assertEqual(arch[0].body, "Leave the page alone until v2.")
 

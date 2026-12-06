@@ -93,8 +93,21 @@ class EnvValues(helpers.TmpProject):
         self.assertNotIn("abc", vals)  # 3 chars: below the floor
         self.assertNotIn("abcde", vals)  # 5 chars, not secret-named: below 8
 
-    def test_ports_and_common_values_stay_exempt(self):
-        self.write(".env", "PORT=8080\nDB_PORT=5432\nAPI_TOKEN=test\nSECRET_MODE=production\nAUTH_HOST=localhost\n")
+    def test_non_secret_keys_keep_their_exemptions(self):
+        self.write(".env", "PORT=8080\nDB_PORT=5432\nNODE_ENV=production\nHOST=localhost\nLOG_LEVEL=debug\n")
+        self.assertEqual(firewall.env_values(self.dir), [])
+
+    def test_secret_named_keys_get_no_common_word_exemption(self):
+        self.write(".env", "API_TOKEN=test\nAUTH_MODE=production\nDB_PASSWORD=localhost\nSECRET_FLAG=true1\nAPP_KEY=staging\n")
+        vals = firewall.env_values(self.dir)
+        for v in ["test", "production", "localhost", "true1", "staging"]:
+            self.assertIn(v, vals, v)
+        clean, labels = firewall.redact("the token is test here", self.dir)
+        self.assertEqual(labels, ["env"])
+        self.assertNotIn("is test here", clean)
+
+    def test_secret_named_references_and_templates_are_not_values(self):
+        self.write(".env", "API_TOKEN=$VAULT_TOKEN\nDB_PASSWORD=<set-me>\nAUTH_KEY={{key}}\n")
         self.assertEqual(firewall.env_values(self.dir), [])
 
     def test_a_number_under_a_secret_name_is_not_treated_as_a_port(self):

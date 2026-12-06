@@ -127,10 +127,17 @@ def env_values(project_dir):
             except OSError:
                 continue
             for k, v in pairs.items():
-                if not v or v.lower() in _COMMON or _PLACEHOLDER.match(v):
-                    continue
                 secret_named = bool(_SECRET_KEY.search(k))
-                if not secret_named and v.isdigit() and 0 < int(v) <= 65535:
+                if not v:
+                    continue
+                if secret_named:
+                    # a secret-named key is never exempted by word: `API_TOKEN=test` is blocked.
+                    # Only a reference or template (`$X`, `<x>`, `{{x}}`) is not a literal value.
+                    if v.startswith(("<", "$", "%", "{{")):
+                        continue
+                elif v.lower() in _COMMON or _PLACEHOLDER.match(v):
+                    continue
+                elif v.isdigit() and 0 < int(v) <= 65535:
                     continue  # a plain port number
                 if len(v) >= (4 if secret_named else 8):
                     found.add(v)
