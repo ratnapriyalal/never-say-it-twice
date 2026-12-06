@@ -297,6 +297,103 @@ class BodyText(Base):
         self.assertEqual(len(self.stale(2)["a"]), 1)
 
 
+class PlannedLocations(Base):
+    """Where new files should go is not stale just because nothing is there yet; what moved or vanished is."""
+
+    def setUp(self):
+        super().setUp()
+        self.init_repo()
+        self.write("src/app.py", "x")
+        self.commit_all("add")
+
+    def stale(self, count=2):
+        return dict(self.run_expiry(count=count)[0].stale)
+
+    def test_anchor_path_and_text_about_a_folder_git_never_saw_stay_quiet(self):
+        self.add("anchor", anchors=[{"file": "src/billing"}])
+        self.add("paths", scope="path", paths=["src/contracts/**"])
+        self.add("text", body="Keep all validation schemas in src/schemas/ because codegen reads them.")
+        self.add("ticks", body="Schemas go in `src/schemas/`.")
+        self.stale(1)
+        self.assertEqual(self.stale(2), {})
+        self.assertEqual(self.stale(3), {})
+
+    def test_the_same_things_are_flagged_once_the_folder_has_existed(self):
+        self.add("anchor", anchors=[{"file": "src/billing"}])
+        self.add("paths", scope="path", paths=["src/billing/**"])
+        self.add("text", body="Billing code lives in src/billing/ and is frozen.")
+        self.write("src/billing/pay.py", "x")
+        self.commit_all("billing")
+        self.stale(1)
+        self.git("rm", "-rq", "src/billing")
+        self.commit_all("gone")
+        got = self.stale(2)
+        self.assertEqual(sorted(got), ["anchor", "paths", "text"])
+
+    def test_without_git_history_the_old_behaviour_is_kept(self):
+        import shutil
+        shutil.rmtree(os.path.join(self.dir, ".git"))
+        self.add("anchor", anchors=[{"file": "src/billing"}])
+        self.stale(1)
+        self.assertIn("anchor", self.stale(2))
+
+
+class Lockfiles(Base):
+    """A rule that prescribes one package manager goes stale when the repo switches to another's lockfile."""
+
+    def stale(self, count=2):
+        return dict(self.run_expiry(count=count)[0].stale)
+
+    def lock(self, *names):
+        for n in names:
+            self.write(n, "x")
+
+    def test_switch_from_npm_to_pnpm_is_flagged_with_a_suggestion(self):
+        self.add("pm", body="Install dependencies with npm install.")
+        self.lock("package-lock.json")
+        self.assertEqual(self.stale(1), {})
+        os.unlink(os.path.join(self.dir, "package-lock.json"))
+        self.lock("pnpm-lock.yaml")
+        msg = self.stale(2)["pm"][0]
+        self.assertIn("prescribes npm", msg)
+        self.assertIn("pnpm-lock.yaml", msg)
+        self.assertIn("update the rule to pnpm", msg)
+
+    def test_other_directions_and_bun_lock_variants(self):
+        self.add("a", body="Use pnpm instead of npm.", instead="pnpm install")
+        self.add("b", body="Run yarn install after pulling.")
+        self.lock("package-lock.json")
+        self.assertEqual(sorted(self.stale(1)), [])
+        got = self.stale(2)
+        self.assertEqual(sorted(got), ["a", "b"])
+        self.assertIn("prescribes pnpm", got["a"][0])
+        os.unlink(os.path.join(self.dir, "package-lock.json"))
+        self.lock("bun.lock")
+        self.assertIn("bun.lock", self.stale(3)["b"][0])
+
+    def test_quiet_when_there_is_nothing_to_compare_or_it_is_ambiguous(self):
+        self.add("pm", body="Install dependencies with npm install.")
+        self.assertEqual(self.stale(1), {})
+        self.assertEqual(self.stale(2), {})  # no lockfile at all
+        self.lock("pnpm-lock.yaml", "yarn.lock")
+        self.assertEqual(self.stale(3), {})  # several lockfiles: ambiguous
+        self.lock("package-lock.json")
+        self.assertEqual(self.stale(4), {})  # the rule's own lockfile is present
+
+    def test_a_rule_that_only_forbids_a_manager_prescribes_nothing(self):
+        self.add("never", body="Never use npm here.")
+        self.lock("pnpm-lock.yaml")
+        self.stale(1)
+        self.assertEqual(self.stale(2), {})
+
+    def test_correct_rules_and_unrelated_rules_stay_quiet(self):
+        self.add("ok", body="Use pnpm instead of npm.")
+        self.add("other", body="Prefer small commits, see the pnpmish guide.")  # not the word pnpm
+        self.lock("pnpm-lock.yaml")
+        self.stale(1)
+        self.assertEqual(self.stale(2), {})
+
+
 class Retirement(Base):
     def test_unused_failure_rule_is_archived_after_15_sessions(self):
         self.add(source="failure", scope="command", match={"tool": "Bash", "pattern": "x"})

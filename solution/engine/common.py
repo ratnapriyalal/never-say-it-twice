@@ -32,6 +32,13 @@ def git(project, *args, timeout=3):
     return p.stdout if p.returncode == 0 else None
 
 
+def ever_existed(project, rel):
+    """Did git ever track this path? True or False, or None when git cannot say (no repo, no commits yet).
+    A path that never existed cannot have moved: a rule about where new files should go is not stale."""
+    out = git(project, "log", "-1", "--format=%h", "--", rel)
+    return None if out is None else bool(out.strip())
+
+
 def _renames(project):
     """(old, new) renames, newest first: staged but uncommitted ones (`git mv`), then committed history.
     Paths are relative to the project folder."""

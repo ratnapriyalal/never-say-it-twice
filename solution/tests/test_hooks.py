@@ -142,6 +142,15 @@ class Session(Base):
         self.assertTrue(second.startswith(first.splitlines()[0]))
         self.assertLessEqual(len(first), 500)  # terse
 
+    def test_a_lockfile_switch_is_flagged_at_session_start(self):
+        self.rule("pm", "Install dependencies with npm install.")
+        self.write("package-lock.json", "{}")
+        self.assertNotIn("Possibly stale", self.start("a")["hookSpecificOutput"]["additionalContext"])
+        os.unlink(os.path.join(self.dir, "package-lock.json"))
+        self.write("pnpm-lock.yaml", "x")
+        text = self.start("b")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("pm: it prescribes npm, but the repo now has only pnpm-lock.yaml", text)
+
     def test_up_to_ten_stale_rules_are_listed(self):
         for i in range(12):
             self.rule("r%02d" % i, "Rule number %d keeps its notes in a file." % i, anchors=[{"file": "gone%02d.txt" % i}])

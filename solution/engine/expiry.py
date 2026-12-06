@@ -142,6 +142,8 @@ def anchor_problems(project, rule):
         if not f or not _safe_rel(f):
             continue
         if not os.path.exists(os.path.join(project, f)):
+            if common.ever_existed(project, f) is False:
+                continue  # never existed in git: a planned location, not a moved one
             moved = common.moved_to(project, f)
             probs.append("%s no longer exists" % f + (" (moved to %s)" % moved if moved
                                                       else " (deleted or renamed)"))
@@ -158,18 +160,40 @@ def path_problems(project, rule):
         if glob.glob(os.path.join(project, g), recursive=True):
             return []
     msg = "no file matches %s any more" % ", ".join(globs)
-    for g in globs:  # where did the folder the glob starts in go?
-        parts, lead = g.split("/"), []
-        for part in parts:
+    prefixes = []
+    for g in globs:  # the folder each glob starts in
+        lead = []
+        for part in g.split("/"):
             if re.search(r"[*?\[{]", part):
                 break
             lead.append(part)
-        prefix = "/".join(lead)
+        prefixes.append("/".join(lead))
+    if all(p and common.ever_existed(project, p) is False for p in prefixes):
+        return []  # none of those folders ever existed: paths for files still to come, not paths that moved
+    for g, prefix in zip(globs, prefixes):  # where did the folder the glob starts in go?
         if prefix and not os.path.exists(os.path.join(project, prefix)):
             moved = common.moved_to(project, prefix)
             if moved:
                 return [msg + " (%s moved to %s: update paths to %s)" % (prefix, moved, moved + g[len(prefix):])]
     return [msg]
+
+
+_LOCKS = {"npm": ("package-lock.json",), "yarn": ("yarn.lock",), "pnpm": ("pnpm-lock.yaml",), "bun": ("bun.lockb", "bun.lock")}
+
+
+def lockfile_problems(project, rule):
+    """A rule that prescribes one JS package manager is stale once the repo has moved to another one's lockfile.
+    Silent with several lockfiles (ambiguous) or none (nothing to compare with)."""
+    forbid, _ = common.facts_from_text(rule.body, rule.meta.get("instead"))
+    text = "%s %s" % (rule.body, rule.meta.get("instead") or "")
+    want = {pm for pm in _LOCKS if common.mentions(text, pm) and not any(common.mentions(t, pm) for t in forbid)}
+    have = {pm for pm, files in _LOCKS.items() if any(os.path.exists(os.path.join(project, f)) for f in files)}
+    if not want or len(have) != 1 or have & want:
+        return []
+    now = next(iter(have))
+    return ["it prescribes %s, but the repo now has only %s: update the rule to %s or retire it"
+            % (" and ".join(sorted(want)), _LOCKS[now][0] if os.path.exists(os.path.join(project, _LOCKS[now][0]))
+               else _LOCKS[now][-1], now)]
 
 
 class _Repo:
@@ -202,8 +226,8 @@ def body_problems(repo, rule):
                 cands.append(p)
         for c in cands:
             c = c.rstrip(".,;:")
-            if c in seen:
-                continue
+            if c in seen or common.ever_existed(repo.project, c) is False:
+                continue  # (a path git has never seen is a place to put things, not a reference that went stale)
             seen.add(c)
             hit = claudemd._broken_ref(repo.project, "`%s`" % c, False, repo._files, repo.basenames)
             if hit:
@@ -244,7 +268,7 @@ def run(store, st, today=None, env=None):
             continue
         probs = anchor_problems(project, rule)
         if rs.get("first_seen_session", count) < count:  # not in the session it was created
-            probs += path_problems(project, rule)
+            probs += path_problems(project, rule) + lockfile_problems(project, rule)
             if not probs:  # anchors are the precise check; the rule text is the fallback
                 probs += body_problems(repo, rule)
         if probs:
