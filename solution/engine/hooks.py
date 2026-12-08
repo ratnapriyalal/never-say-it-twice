@@ -6,6 +6,7 @@ Set NSIT_DEBUG=1 to see the traceback on stderr.
 import datetime
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -42,6 +43,7 @@ def _prune(st, keep=KEEP_SESSIONS):
 # ------------------------------------------------------------------ SessionStart
 
 STALE_SHOWN = 10
+LEARNED_SHOWN = 5
 
 
 def _directive():
@@ -49,6 +51,22 @@ def _directive():
     return ("never-say-it-twice: whenever the person mentions a project decision, convention, preference, freeze or the "
             "reason behind one, even casually inside a coding request, record it right away with the "
             "never-say-it-twice:remember skill (who, when, why, scope; never secrets). CLI: %s" % common.nsit_cmd())
+
+
+def _learned_lines(rules):
+    """Verified commands, so the next session does not have to fail first. Only what the plugin learned itself
+    (`source: failure`): rules a person scoped stay out until they apply."""
+    learned = [r for r in rules if r.meta.get("source") == "failure" and r.meta.get("scope") == "command"
+               and r.meta.get("instead")]
+    if not learned:
+        return []
+    learned.sort(key=lambda r: str(r.meta.get("when") or ""), reverse=True)
+    lines = ["Verified commands, learned from failures here:"]
+    for r in learned[:LEARNED_SHOWN]:
+        m = re.match(r"`([^`]+)` fails here", r.body.strip())
+        line = "- run `%s`" % r.meta["instead"] + (" (`%s` fails)" % m.group(1) if m else "")
+        lines.append(common.clip(line, 200))
+    return lines
 
 
 def _summary(store, rules, rep, cm):
@@ -59,6 +77,7 @@ def _summary(store, rules, rep, cm):
     if rules:
         lines.append("never-say-it-twice: %d active rule(s) (%s)." % (
             len(rules), ", ".join("%d %s" % (n, s) for s, n in sorted(counts.items()))))
+    lines += _learned_lines(rules)
     if rep and rep.archived:
         lines.append("Archived this session: " + "; ".join("%s (%s)" % a for a in rep.archived) + ".")
     if rep and rep.stale:

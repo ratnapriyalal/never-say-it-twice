@@ -416,3 +416,65 @@ class FailureToFix(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChainedCommands(Base):
+    """A command chained with `;` or `||` exits 0 whatever happened to its first part."""
+    BAD = "python3 -m unittest discover -s tests"
+    FIX = "PYTHONPATH=src python3 -m unittest discover -s tests"
+    BROKEN = "ImportError: Failed to import test module: test_geo\nFAILED (errors=1)\n"
+
+    def post(self, cmd, out="OK\n"):
+        return capture.post_tool_use(self.s, {"tool_name": "Bash", "tool_input": {"command": cmd},
+                                              "tool_response": {"stdout": out, "stderr": ""}}, "s1")
+
+    def pending(self):
+        return [p["cmd"] for p in self.s.load_state().get("pending_failures", {}).get("s1", [])]
+
+    def test_semicolon_rerun_keeps_the_failure_and_the_fix_is_still_learned(self):
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        self.post(self.BAD + " 2>&1; ls -la tests", self.BROKEN + "test_geo.py\n")
+        self.assertEqual(self.pending(), [self.BAD])
+        self.assertFalse(self.rules())
+        self.post(self.FIX + " 2>&1 | tail -5")
+        self.assertEqual(self.rules()["cmd-python3-unittest-discover"].meta["instead"], self.FIX)
+
+    def test_the_full_error_from_a_semicolon_rerun_lets_the_env_fix_be_learned(self):
+        # the real trace: `tail -5` cuts the ImportError off, only the re-run shows it
+        self.post(self.BAD + " 2>&1 | tail -5", "Ran 1 test in 0.000s\n\nFAILED (errors=1)\n")
+        self.post(self.BAD + " 2>&1; ls -a . tests", self.BROKEN + "test_geo.py\n")
+        self.assertFalse(self.rules())
+        self.post(self.FIX + " 2>&1 | tail -5")
+        self.assertEqual(self.rules()["cmd-python3-unittest-discover"].meta["instead"], self.FIX)
+
+    def test_a_chain_records_no_new_failure(self):
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        self.post("make lint; ls", "error: nope\n")
+        self.assertEqual(self.pending(), [self.BAD])
+
+    def test_quiet_chains_are_not_a_successful_retry_either(self):
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        for cmd in (self.BAD + " 2>&1; ls", self.BAD + " || true", self.BAD + "\nls"):
+            self.post(cmd, "")
+            self.assertEqual(self.pending(), [self.BAD], cmd)
+        self.assertFalse(self.rules())
+
+    def test_chain_with_failure_output_or_or_true_teaches_nothing(self):
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        self.post(self.BAD + " -v 2>&1; ls", self.BROKEN)
+        self.post(self.BAD + " -v || true", "")
+        self.assertFalse(self.rules())
+        self.assertEqual(self.pending(), [self.BAD])
+
+    def test_fix_followed_by_an_exit_echo_with_clean_output_is_learned(self):
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        self.post(self.FIX + ' -v 2>&1; echo "exit=$?"', "OK\nexit=0\n")
+        self.assertIn("cmd-python3-unittest-discover", self.rules())
+
+    def test_plain_retry_still_clears_and_quoted_semicolons_are_not_chains(self):
+        self.assertIsNone(capture.chain_of('python3 -c "import a; a.run()"'))
+        self.assertIsNone(capture.chain_of("find . -name x -exec rm {} \\;"))
+        self.assertIsNone(capture.chain_of("make test && make lint"))
+        self.post(self.BAD + " 2>&1 | tail -5", self.BROKEN)
+        self.post(self.BAD + " 2>&1 | tail -5")
+        self.assertEqual(self.pending(), [])

@@ -160,6 +160,16 @@ def has_pipe(cmd):
     return clean_cmd(cmd) != (cmd or "").rstrip() and bool(re.search(r"(?<![\\'\"])\|", cmd or ""))
 
 
+def chain_of(cmd):
+    """Whose exit code is it? "||" (also a newline): never trust a success. ";": the last command's, so only
+    clean output counts. None: the command's own."""
+    s = re.sub(r"\\.", "", (cmd or "").strip(), flags=re.S)  # escapes (`find -exec .. \;`) and line continuations
+    s = re.sub(r"'[^']*'|\"[^\"]*\"", "", s)
+    if "||" in s or "\n" in s:
+        return "||"
+    return ";" if ";" in s else None
+
+
 def full_cmd(cmd):
     return " ".join(clean_cmd(cmd).split())[:300]
 
@@ -390,6 +400,15 @@ def record_success(store, payload, sid):
     pending = store.load_state().get("pending_failures", {}).get(sid)
     if not pending:
         return None  # nothing failed in this session: no lock, no write
+    chain = chain_of(cmd)
+    text = common.response_text(payload.get("tool_response")) if chain else ""
+    if chain and _FAIL_MARK.search(text):
+        # `cmd 2>&1; ls` to read the whole error: keep it, with the fuller diagnosis a `| tail` had cut off
+        if any(p["cmd"] == firewall.redact(full_cmd(cmd), store.project)[0] for p in pending):
+            _remember_failure(store, cmd, text, sid)
+        return None
+    if chain == "||":
+        return None  # exit 0 says nothing here: keep the failure, learn nothing
 
     def work(st):
         lst = st.get("pending_failures", {}).get(sid, [])
@@ -398,6 +417,8 @@ def record_success(store, payload, sid):
         learned = None
         for p in reversed(lst):
             if p["cmd"] in (full, clean_full):  # the same command now works: a retry, nothing to learn
+                if chain:
+                    continue  # `cmd; ls` exits 0 because `ls` did: not a retry that worked
                 lst.remove(p)
                 break
             if related(p["cmd"], cmd, bool(p.get("inv"))):

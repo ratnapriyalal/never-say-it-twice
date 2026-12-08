@@ -116,6 +116,45 @@ class Quiet(Base):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+class LearnedAtSessionStart(Base):
+    def text(self, sid="a"):
+        return self.start(sid)["hookSpecificOutput"]["additionalContext"]
+
+    def learned(self, n, **kw):
+        kw.setdefault("source", "failure")
+        self.rule("cmd-tool%d" % n, "`tool%d go` fails here (boom %d); `tool%d go --ok` works." % (n, n, n),
+                  scope="command", match={"tool": "Bash", "pattern": "tool%d go$" % n},
+                  instead="tool%d go --ok" % n, **kw)
+
+    def test_a_command_learned_in_one_session_is_known_at_the_next(self):
+        self.bash_fail("npm test", "Exit code 1\nnpm error Missing script: test", sid="a")
+        self.bash_ok("npm run test:unit", sid="a")
+        self.write("package.json", '{"scripts": {"test:unit": "x"}}')
+        self.assertIn("- run `npm run test:unit` (`npm test` fails)", self.text("b"))
+
+    def test_only_learned_rules_are_listed_never_scoped_rules_a_person_made(self):
+        self.write("web/index.html", "x")
+        self.rule("web-style", "PATHBODY use BEM class names.", scope="path", paths=["web/**"])
+        self.rule("billing", "TASKBODY invoices are immutable.", scope="task", keywords=["billing"])
+        for src in ("user", "claude", "claudemd"):
+            self.rule("cmd-" + src, "CMDBODY-%s deploy through the pipeline." % src, scope="command", source=src,
+                      match={"tool": "Bash", "pattern": "deploy-" + src}, instead="INSTEAD-" + src)
+        self.assertNotIn("Verified commands", self.text("a"))
+        self.learned(1)
+        text = self.text("b")
+        self.assertIn("run `tool1 go --ok`", text)
+        for hidden in ("PATHBODY", "TASKBODY", "CMDBODY", "INSTEAD-"):
+            self.assertNotIn(hidden, text)
+
+    def test_at_most_five_one_line_summaries(self):
+        for n in range(8):
+            self.learned(n)
+        lines = [l for l in self.text().splitlines() if l.startswith("- run `")]
+        self.assertEqual(len(lines), hooks.LEARNED_SHOWN)
+        self.assertEqual(hooks.LEARNED_SHOWN, 5)
+        self.assertTrue(all(len(l) <= 200 and "boom" not in l for l in lines))
+
+
 class Session(Base):
     def test_summary_counts_rules_and_names_the_skill(self):
         self.rule("a", "Rule a.")
